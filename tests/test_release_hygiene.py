@@ -31,7 +31,9 @@ def fixture_repo(tmp_path, version="1.2.3", **over):
 # ── versions ──────────────────────────────────────────────────────────────────
 def test_repo_versions_are_aligned():
     assert cr.check_versions(ROOT) == []
-    assert set(cr.read_versions(ROOT).values()) == {"0.6.0"}
+    versions = cr.read_versions(ROOT)
+    assert len(set(versions.values())) == 1, versions  # all five agree (tools/bump_version.py keeps them so)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", next(iter(versions.values())))
 
 
 def test_version_mismatch_and_tag_checks(tmp_path):
