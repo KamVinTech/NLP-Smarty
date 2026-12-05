@@ -524,10 +524,21 @@ def _git(root: str, *args: str) -> list[str] | None:
     return p.stdout.splitlines() if p.returncode == 0 else None
 
 
+_IN_GIT: dict[str, bool] = {}
+
+
+def in_git_worktree(root: str) -> bool:
+    """True inside any git work tree. `isdir(root/.git)` is wrong for `git worktree` checkouts (there `.git` is a file,
+    and Claude desktop runs every session in one) and for subdirectories of a repository."""
+    key = os.path.abspath(root)
+    if key not in _IN_GIT:
+        _IN_GIT[key] = (_git(key, "rev-parse", "--is-inside-work-tree") or [""])[0].strip() == "true"
+    return _IN_GIT[key]
+
+
 def iter_repo_files(root: str) -> Iterator[str]:
     """Yield repo-relative POSIX paths of indexable files (git-tracked + untracked-unignored, else a pruned walk)."""
-    listed = _git(root, "ls-files", "--cached", "--others", "--exclude-standard") if os.path.isdir(
-        os.path.join(root, ".git")) else None
+    listed = _git(root, "ls-files", "--cached", "--others", "--exclude-standard") if in_git_worktree(root) else None
     if listed is None:
         listed = []
         for dp, dns, fns in os.walk(root):
@@ -551,8 +562,13 @@ def _connect(root: str) -> sqlite3.Connection:
     if not os.path.exists(gi):
         with open(gi, "w") as f:
             f.write("*\n")
-    con = sqlite3.connect(os.path.join(d, DB_NAME))
+    con = sqlite3.connect(os.path.join(d, DB_NAME), timeout=2.0)
     con.row_factory = sqlite3.Row
+    # WAL: the hook, the MCP server and the SessionStart refresher open this database concurrently; readers must not
+    # block on (or be blocked by) a refresh. busy_timeout bounds any wait for the single writer.
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout=2000")
+    con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(
         """
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -568,6 +584,7 @@ def _connect(root: str) -> sqlite3.Connection:
     if row and row["v"] != str(SCHEMA_VERSION):
         con.executescript("DELETE FROM files; DELETE FROM symbols; DELETE FROM symbols_fts;")
     con.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (str(SCHEMA_VERSION),))
+    con.commit()  # never hand out a connection that already holds the write lock
     return con
 
 
@@ -602,7 +619,9 @@ def refresh(root: str, con: sqlite3.Connection | None = None) -> dict[str, int]:
     seen: set[str] = set()
     stats = {"scanned": 0, "reparsed": 0, "unchanged": 0, "removed": 0}
     for rel in iter_repo_files(root):
-        full = os.path.join(root, rel)
+        full = resolve_inside(root, rel)
+        if full is None:  # symlink, escape or secret: never indexed (and dropped below if it was before)
+            continue
         try:
             st = os.stat(full)
         except OSError:
@@ -637,7 +656,7 @@ def refresh(root: str, con: sqlite3.Connection | None = None) -> dict[str, int]:
 
 # ── retrieval ─────────────────────────────────────────────────────────────────
 def modified_files(root: str) -> set[str]:
-    if not os.path.isdir(os.path.join(root, ".git")):
+    if not in_git_worktree(root):
         return set()
     out: set[str] = set()
     for line in _git(root, "status", "--porcelain") or []:
@@ -814,14 +833,29 @@ def redact_secrets(text: str) -> str:
     return text
 
 
-def safe_path(root: str, rel: str) -> str:
-    """Resolve `rel` under `root`; raise ValueError on traversal/absolute escape or secret files."""
+def resolve_inside(root: str, rel: str) -> str | None:
+    """Absolute path of `rel` if it is a real file path inside `root`, else None.
+
+    Refused: traversal or absolute escapes, ANY symlink on the way (a committed `notes.py -> ~/.ssh/id_rsa` or
+    `notes.py -> .env` would otherwise be indexed and served under an innocent name), and secret-like names.
+    The root itself may live under a symlink (/tmp -> /private/tmp on macOS); only links inside the repo count.
+    """
     root_real = os.path.realpath(root)
-    full = os.path.realpath(os.path.join(root_real, rel))
-    if full != root_real and not full.startswith(root_real + os.sep):
-        raise ValueError(f"path escapes workspace root: {rel!r}")
-    if SECRET_FILE_RE.search(rel.replace(os.sep, "/")):
-        raise ValueError(f"refusing to read secret-like file: {rel!r}")
+    norm = os.path.normpath(os.path.join(root_real, rel))
+    if norm != root_real and not norm.startswith(root_real + os.sep):
+        return None
+    if os.path.realpath(norm) != norm:  # some component inside the repo is a symlink
+        return None
+    if SECRET_FILE_RE.search(os.path.relpath(norm, root_real).replace(os.sep, "/")):
+        return None
+    return norm
+
+
+def safe_path(root: str, rel: str) -> str:
+    """Resolve `rel` under `root`; raise ValueError on escapes, symlinks or secret files (see `resolve_inside`)."""
+    full = resolve_inside(root, rel)
+    if full is None:
+        raise ValueError(f"refusing to read {rel!r}: outside the workspace, a symlink, or secret-like")
     return full
 
 
@@ -958,7 +992,10 @@ def find_references(root: str, name: str, limit: int = 40, token_budget: int = 7
         if not include_tests and _TEST_PATH_RE.search(path):
             continue
         try:
-            with open(os.path.join(root, path), encoding="utf-8", errors="replace") as f:
+            full = resolve_inside(root, path)
+            if full is None:
+                continue
+            with open(full, encoding="utf-8", errors="replace") as f:
                 text = f.read()
         except OSError:
             continue

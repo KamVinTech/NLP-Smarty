@@ -125,7 +125,7 @@ def test_messages_request_is_gated_safely_and_usage_is_normalised(gw, up):
     assert sent["messages"][0]["content"][0]["text"] == REMINDER  # system-reminder wrapper untouched
     assert sent["messages"][1] == original["messages"][1]  # thinking signature + tool_use byte-identical
     assert sent["messages"][2] == original["messages"][2] and sent["system"] == original["system"]
-    assert sent["tools"][0]["cache_control"] == {"type": "ephemeral"} and "in order to" not in sent["tools"][0]["description"]
+    assert sent["tools"] == original["tools"]  # default profile strict: tool definitions forwarded byte-identical
     h = up.seen[0]["headers"]
     assert h["x-api-key"] == KEY and h["anthropic-version"] == "2023-06-01" and h["anthropic-beta"] == "prompt-caching-2024-07-31"
     assert r.getheader("X-ContextGate-Applied") == "1"

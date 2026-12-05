@@ -143,21 +143,22 @@ Options (`python3 gateway.py -h`): `--host` (default `127.0.0.1`), `--port` (`87
 
 | Profile | Does |
 |---|---|
-| `strict` (default) | Prose of user messages and tool-schema `description` strings only |
-| `balanced` | + hedging words and causal duplicate collapse |
+| `strict` (default) | Prose the user typed, only. Tool definitions, system prompts and everything else are forwarded byte-identical |
+| `balanced` | + hedging words, tool-schema `description` strings, causal duplicate collapse |
 | `aggressive` | + articles in long prose |
 
 **What is rewritten, per API**
 
-- OpenAI: user message text and tool-schema descriptions. Tool schemas keep their exact JSON structure.
-- Anthropic `/v1/messages`: only the user's plain-text blocks (not `<system-reminder>` wrappers) and tool/`input_schema` descriptions. `system`, signed `thinking`, `tool_use`, `tool_result` (strict) and `cache_control` are forwarded verbatim. Usage is normalised as fresh + cache read + cache write. `count_tokens` and batches are relayed ungated.
-- Verified by tests against the documented formats and block shapes seen in real request recordings; **not yet verified against live Claude Code traffic**. Per the [Claude Code gateway docs](https://code.claude.com/docs/en/llm-gateway-connect), a base URL alone does not replace a subscription login, and the desktop app ignores `ANTHROPIC_BASE_URL`/`settings.json`; use the CLI or the VS Code extension setting.
+- OpenAI: user message text (`strict`), plus tool-schema descriptions from `balanced` up. Tool schemas keep their exact JSON structure.
+- Anthropic `/v1/messages`: only the user's plain-text blocks (not `<system-reminder>` wrappers), plus tool/`input_schema` descriptions from `balanced` up. `system`, signed `thinking`, `tool_use`, `tool_result` (strict) and `cache_control` are forwarded verbatim. Usage is normalised as fresh + cache read + cache write. `count_tokens` and batches are relayed ungated.
+- A change that would only alter spacing is never made (it would cost a different, cache-busting request for nothing).
+- Verified by tests and on live Claude Code traffic (2026-11/12): on real sessions `strict` saved 0.0-0.02% of prompt tokens, because typed text is ~0.1% of a request and ~90% of prompt tokens are provider cache reads. Per the [Claude Code gateway docs](https://code.claude.com/docs/en/llm-gateway-connect), a base URL alone does not replace a subscription login, and the desktop app ignores `ANTHROPIC_BASE_URL`/`settings.json`; use the CLI or the VS Code extension setting.
 
 **Ledger** (`~/.smarty/ledger.db`): counts only, never prompt text, responses, headers or credentials. Savings are original vs forwarded request size with the same estimator, calibrated against the provider's exact `usage`; USD uses a price table you supply. The row is written after the response is sent, so it adds no latency.
 
 **Hardening (each has a test in `tests/test_security.py`)**: loopback bind unless `--allow-remote`; origin-form request targets only (no `..`, encoded dot-segments, CR/LF, NUL, backslash); validated `Content-Length` and chunk sizes (size limit checked before reading); `Transfer-Encoding` + `Content-Length` together rejected; 60 s client socket timeout; deeply nested JSON forwarded verbatim; bounded gate work (pathological input skips compression and forwards the original); `--record` file forced to mode 0600; log lines sanitised; warning for plain-http non-loopback upstreams; SIGTERM drains in-flight requests so no ledger row is lost.
 
-**Measure before you claim.** Run `serve --record traffic.jsonl`, then `bench traffic.jsonl` on your own traffic to see which transforms apply. `--record` stores original prompts: keep the file private.
+**Measure before you claim.** Run `serve --record traffic.jsonl`, then `bench traffic.jsonl` on your own traffic to see which transforms apply, and `python tools/traffic_report.py traffic.jsonl --out report.md` for a per-repository table of what was rewritten and what was left untouched, with before/after examples. `--record` stores original prompts: keep the file and the report private.
 
 ---
 
@@ -174,6 +175,7 @@ python3 smarty_cli.py audit --last 10         # where do your sessions' tokens g
 ```
 
 - **Two install modes, same command.** From a clone, `init` registers the launcher scripts (`<clone>/smarty_hook.py`); from a pip install it registers `python -m contextgate_core.hook` / `-m contextgate_core.mcp_server` using the interpreter that has the package. `doctor` and `uninstall` recognise both.
+- The index never follows symlinks: a path that passes through one is neither indexed nor read (a committed `notes.py -> ~/.ssh/id_rsa` stays invisible), and git worktrees are detected properly, so `.gitignore` applies there too.
 - Hooks go to `.claude/settings.local.json` (machine-specific, git-excluded); `--scope project` shares them. `init` is idempotent, merges into existing JSON (aborts on unparseable files) and keeps one-time backups in `.smarty/backups/`.
 - The hook is fail-open (always exits 0), stdlib-only, never injects the same symbol twice in a session, and stays silent below a confidence gate.
 - MCP tools: `smarty_get_context`, `smarty_find_symbol`, `smarty_find_references`, `smarty_repo_map`, `smarty_get_slice`, plus the optimizer tools (`smarty_optimize`, `smarty_audit_response`, `smarty_compress_context`, `smarty_compress_tool_schema`). The server's agent-facing instructions are **off by default** (in a live test the agent never used the tools even with them); opt in with `SMARTY_MCP_INSTRUCTIONS=on` in the `env` of `.mcp.json`.

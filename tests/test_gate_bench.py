@@ -28,7 +28,8 @@ def test_load_formats(tmp_path):
 def test_run_measures_savings_by_category_and_safety():
     r = gb.run([req(1), req(3)], "strict")
     assert r["requests"] == 2 and r["applied"] == 2 and r["saved_tokens"] > 0 and r["verification_fallbacks"] == 0
-    assert r["categories"]["user_text"]["saved"] > 0 and r["categories"]["tool_schemas"]["saved"] > 0
+    assert r["categories"]["user_text"]["saved"] > 0 and r["categories"]["tool_schemas"]["saved"] == 0  # strict: tools untouched
+    assert gb.run([req(1), req(3)], "balanced")["categories"]["tool_schemas"]["saved"] > 0
     assert r["categories"]["duplicates"]["saved"] == 0  # strict never collapses duplicates
     assert r["saved_pct"] == round(100 * r["saved_tokens"] / r["raw_tokens"], 2)
     assert r["gate_ms_p95"] < 100 and r["errors"] == 0

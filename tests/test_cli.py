@@ -248,3 +248,23 @@ def test_entries_written_in_clone_mode_are_recognised_after_switching_to_install
     assert len(cmds(jl(repo, ".claude/settings.local.json"), "UserPromptSubmit")) == 1
     assert run(repo, "uninstall") == 0
     assert not (repo / ".mcp.json").exists()
+
+
+def test_init_in_a_git_worktree_excludes_local_settings_in_the_shared_git_dir(tmp_path, monkeypatch):
+    """`.git` is a file in a worktree; 0.6.0 skipped the exclude entry there, so the local settings file could be committed."""
+    empty = tmp_path / "empty-gitconfig"
+    empty.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))       # hermetic: no user-level core.excludesFile
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))  # ...and no ~/.config/git/ignore
+    main = tmp_path / "main"
+    subprocess.run(["git", "init", "-q", str(main)], check=True)
+    (main / "a.py").write_text("def f():\n    return 1\n")
+    subprocess.run(["git", "-C", str(main), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(main), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "i"], check=True)
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", str(wt)], check=True)
+    assert run(wt, "init") == 0
+    status = subprocess.run(["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all"],
+                            capture_output=True, text=True).stdout
+    assert ".mcp.json" in status  # sanity: untracked files ARE listed, so the next check is meaningful
+    assert "settings.local.json" not in status, status
