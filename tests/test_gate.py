@@ -114,9 +114,15 @@ def _strip_descriptions(node):
     return node
 
 
-def test_tool_schema_structure_is_identical_only_descriptions_change():
+def test_strict_never_touches_tool_definitions():
     body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": TOOLS}
     r = gate.gate_openai_request(body, "strict")
+    assert r.body["tools"] == TOOLS and r.by_category["tool_schemas"] == (0, 0)
+
+
+def test_tool_schema_structure_is_identical_only_descriptions_change():
+    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": TOOLS}
+    r = gate.gate_openai_request(body, "balanced")
     assert r.applied and r.by_category["tool_schemas"][1] < r.by_category["tool_schemas"][0]
     assert _strip_descriptions(r.body["tools"]) == _strip_descriptions(TOOLS)  # types, enum, required untouched
     assert json.loads(json.dumps(r.body["tools"]))  # still valid JSON
@@ -227,7 +233,7 @@ def a_req():
             "tools": A_TOOLS}
 
 
-def test_anthropic_only_the_users_plain_text_and_tool_descriptions_change():
+def test_anthropic_strict_changes_only_the_users_plain_text():
     body = a_req()
     r = gate.gate_anthropic_request(body, "strict")
     assert r.applied and body == a_req()  # the caller's object is never mutated
@@ -239,11 +245,13 @@ def test_anthropic_only_the_users_plain_text_and_tool_descriptions_change():
     assert out["system"] == body["system"]  # system prompt untouched (and its cache_control)
     assert out["messages"][1] == body["messages"][1]  # thinking signature, assistant text and tool_use verbatim
     assert out["messages"][2] == body["messages"][2]  # tool_result untouched in strict
-    t = out["tools"][0]
+    assert out["tools"] == body["tools"]  # strict: tool definitions are not the user's text, never rewritten
+    assert r.by_category["user_text"][1] < r.by_category["user_text"][0]
+    b = gate.gate_anthropic_request(a_req(), "balanced").body  # balanced still shortens descriptions, structure intact
+    t = b["tools"][0]
     assert t["cache_control"] == {"type": "ephemeral"} and "in order to" not in t["description"] and "get_user_by_id" in t["description"]
-    assert _strip_descriptions(out["tools"]) == _strip_descriptions(A_TOOLS)  # input_schema structure identical
+    assert _strip_descriptions(b["tools"]) == _strip_descriptions(A_TOOLS)  # input_schema structure identical
     assert "do not pass secrets" in t["input_schema"]["properties"]["command"]["description"]
-    assert r.by_category["user_text"][1] < r.by_category["user_text"][0] and r.by_category["tool_schemas"][1] < r.by_category["tool_schemas"][0]
 
 
 def test_anthropic_string_content_and_non_prose_blocks():
@@ -311,3 +319,31 @@ def test_detect_api_and_dispatcher():
     assert gate.detect_api("junk") == "openai"
     assert gate.gate_request(a_req()).applied and gate.gate_request({"messages": [{"role": "user", "content": PROMPT}]}).applied
     assert gate.gate_request(a_req(), api="openai").body is not None  # explicit routing wins over detection
+
+
+@pytest.mark.parametrize("level", ["strict", "balanced", "aggressive"])
+@pytest.mark.parametrize("token", [".md", ".env", ".gitignore", ".html", ".NET", ".env.local", "!important", "?query"])
+def test_a_word_that_starts_with_punctuation_is_never_glued_to_the_previous_word(level, token):
+    """Regression (0.6.0): 'save it as .env' became 'save it as.env' in every profile, including the default strict."""
+    text = f"Could you please basically save it to {token} in order to keep the value, and then add it to {token} again."
+    out, _ok = gate.gate_text(text, level)
+    assert out.count(f" {token}") == text.count(f" {token}"), out
+
+
+@pytest.mark.parametrize("text", ["Could you please run cp config . in order to copy it", "Please basically type ls . | wc"])
+def test_the_authors_own_space_before_punctuation_is_preserved(text):
+    out, _ok = gate.gate_text(text, "strict")
+    assert " ." in out, out
+
+
+def test_a_space_left_behind_by_a_removed_filler_is_still_cleaned_up():
+    out, _ = gate.gate_text("Fix the retry bug , could you please .", "strict")
+    assert "  " not in out
+
+
+def test_a_change_that_would_only_alter_spacing_is_not_made():
+    text = "Run   the tests.\tThen  report."  # nothing to remove, only spacing could change
+    assert gate.gate_text(text, "aggressive") == (text, True)
+    body = {"messages": [{"role": "user", "content": text}]}
+    r = gate.gate_openai_request(body, "strict")
+    assert r.body == body and not r.applied

@@ -235,16 +235,26 @@ def _plan_hooks(plan: Plan, root: str, scope: str, python: str, home: str) -> No
 
 
 def _plan_git_exclude(plan: Plan, root: str, rel: str) -> None:
-    """Keep machine-specific local settings out of commits via .git/info/exclude (never edits .gitignore)."""
-    if not os.path.isdir(os.path.join(root, ".git")):
+    """Keep machine-specific local settings out of commits via git's info/exclude (never edits .gitignore).
+
+    Located with `git rev-parse --git-path`, so it also works in `git worktree` checkouts (where `.git` is a file and
+    info/exclude lives in the shared git dir) and when `root` is a subdirectory of the repository."""
+    from . import repo_indexer as ri
+
+    if not ri.in_git_worktree(root):
         return
     ignored = subprocess.run(["git", "-C", root, "check-ignore", "-q", rel], capture_output=True).returncode == 0
     if ignored:
         return
-    ex = os.path.join(root, ".git", "info", "exclude")
+    git_path = (ri._git(root, "rev-parse", "--git-path", "info/exclude") or [""])[0].strip()
+    prefix = (ri._git(root, "rev-parse", "--show-prefix") or [""])[0].strip()
+    if not git_path:
+        return
+    ex = git_path if os.path.isabs(git_path) else os.path.join(root, git_path)
+    entry = prefix + rel  # exclude patterns are relative to the work-tree top
     cur = plan.current(ex) or ""
-    if rel not in cur.split("\n"):
-        plan.write(ex, cur + ("" if cur.endswith("\n") or not cur else "\n") + rel + "\n")
+    if entry not in cur.split("\n"):
+        plan.write(ex, cur + ("" if cur.endswith("\n") or not cur else "\n") + entry + "\n")
 
 
 # ── MCP ───────────────────────────────────────────────────────────────────────
@@ -337,7 +347,9 @@ def cmd_init(a: argparse.Namespace) -> int:
     if not os.path.isfile(python):
         raise InitError(f"python interpreter not found: {python}")
     plan = Plan()
-    if not os.path.isdir(os.path.join(root, ".git")):
+    from . import repo_indexer as ri
+
+    if not ri.in_git_worktree(root):
         plan.notes.append("not a git repository: only a plain directory walk will be indexed (no .gitignore awareness)")
     if not a.no_hooks:
         _plan_hooks(plan, root, a.scope, python, home)

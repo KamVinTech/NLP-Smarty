@@ -39,7 +39,9 @@ class Profile:
 
 
 PROFILES = {
-    "strict": Profile("strict", 1, False),
+    # strict rewrites only what the user typed: tool definitions are someone else's instructions (0.6.0 removed
+    # "I want" from an example inside a Claude Code tool description) and measured ~0 savings on real traffic
+    "strict": Profile("strict", 1, False, schemas=False),
     "balanced": Profile("balanced", 2, True),
     "aggressive": Profile("aggressive", 3, True),
 }
@@ -53,6 +55,7 @@ _PROT_RES = [re.compile(p) for p in (
     r"https?://[^\s<>\"')\]]+",                                             # URLs
     r"[\w.+\-]+@[\w\-]+\.[\w.\-]+",                                         # emails
     r"(?:\.{0,2}/)?(?:[\w.\-]+/)+[\w.\-]*",                                 # paths with a slash
+    r"(?<![\w.])\.[A-Za-z_][\w\-]*(?:\.[\w\-]+)*",                           # dot-names and extensions: .env .md .gitignore
     r"\b[\w\-]+\.(?:py|ts|tsx|js|jsx|json|md|ya?ml|toml|txt|sh|go|rs|java|rb|cc?|cpp|hpp?|css|html|sql)\b",  # file names
     r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b",                                   # snake_case
     r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b",                                   # CONSTANT_CASE
@@ -127,6 +130,10 @@ def protected_ranges(text: str) -> list[tuple[int, int]]:
 
 
 # ── prose compression ─────────────────────────────────────────────────────────
+# punctuation that ENDS something: followed by whitespace or the end. ".env", ".md", "!important" are words, not punctuation
+_SPACED_PUNCT = re.compile(r"[ \t]+([,;.!?])(?=\s|$)")
+
+
 def _compress_prose(seg: str, level: int) -> str:
     out = seg
     for pat, rep, _label in _p._LEXICAL_PHRASE_MAP:
@@ -138,7 +145,8 @@ def _compress_prose(seg: str, level: int) -> str:
     if level >= 3 and len(out.split()) > 25:
         out = _p._AGGRESSIVE_ARTICLES_RE.sub("", out)
     out = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", out)       # collapse inner runs only: never indentation
-    out = re.sub(r"[ \t]+([,;.!?])", r"\1", out)             # " ," left behind by a removed filler
+    if not _SPACED_PUNCT.search(seg):                       # the author's own "cp file ." / " ?" spacing is never "fixed"
+        out = _SPACED_PUNCT.sub(r"\1", out)                  # " ," left behind by a removed filler (not the dot of ".env")
     lead, trail = seg[:len(seg) - len(seg.lstrip(" \t"))], seg[len(seg.rstrip(" \t")):]
     core = out.strip(" \t")
     if not core:
@@ -200,7 +208,9 @@ def gate_text(text: str, level: int | str = 1) -> tuple[str, bool]:
         out = _compress_segments(text, level)
     except WorkBudgetExceeded:
         return text, False
-    if out != text and verify(text, out):
+    if out.split() == text.split():  # only spacing would change: not worth a different (cache-busting) request
+        return text, True
+    if verify(text, out):
         return text, False
     return out, True
 

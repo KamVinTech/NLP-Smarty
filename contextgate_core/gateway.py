@@ -224,6 +224,7 @@ def make_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
         def do_PATCH(self) -> None: self._handle()
         def do_DELETE(self) -> None: self._handle()
         def do_OPTIONS(self) -> None: self._handle()
+        def do_HEAD(self) -> None: self._handle()  # Claude Code probes `HEAD /api/hello`; 0.6.0 answered 501
 
         def _send_error_json(self, status: int, message: str, kind: str) -> None:
             body = json.dumps({"error": {"message": message, "type": kind}}).encode()
@@ -336,9 +337,14 @@ def make_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
                     text, usage = st.result()
                 else:
                     data = resp.read()
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
+                    if self.command == "HEAD":  # no body; report the length the upstream announced
+                        if resp.getheader("Content-Length") is not None:
+                            self.send_header("Content-Length", resp.getheader("Content-Length"))
+                        self.end_headers()
+                    else:
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
                     enc = (resp.getheader("Content-Encoding") or "").lower()
                     if kind and resp.status == 200 and enc in ("", "identity", "gzip"):
                         try:

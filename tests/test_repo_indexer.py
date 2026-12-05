@@ -529,3 +529,120 @@ def test_find_references_callers_come_from_usages_not_stored_call_lists(tmp_path
     assert [c["name"] for c in out["callers"]] == ["Svc.run"]
     assert ri.find_references(_mk(tmp_path / "d", {"d.md": "# Heading\nCall charge() here.\n", "a.py": "def charge():\n    pass\n"}),
                               "charge")["callers"] == []  # prose never makes a heading a caller
+
+
+# ── symlinks (security) ───────────────────────────────────────────────────────
+def _git_repo(tmp_path):
+    import subprocess
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "app.py").write_text("def real_function():\n    return 1\n")
+    return repo
+
+
+def _add_all(repo):
+    import subprocess
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+
+
+def test_a_symlink_to_a_file_outside_the_repo_is_never_indexed_or_read(tmp_path):
+    outside = tmp_path / "outside.py"
+    outside.write_text("def stolen_secret_function():\n    return 'PRIVATE'\n")
+    repo = _git_repo(tmp_path)
+    os.symlink(outside, repo / "innocent.py")
+    _add_all(repo)
+    ri.refresh(str(repo))
+    assert ri.find_symbol(str(repo), "stolen_secret_function") == []
+    assert ri.find_symbol(str(repo), "real_function")  # normal files still indexed
+    assert "PRIVATE" not in json.dumps(ri.find_references(str(repo), "stolen_secret_function"))
+    with pytest.raises(ValueError):
+        ri.get_slice(str(repo), "innocent.py", 1, 2)
+
+
+def test_a_symlink_with_an_innocent_name_to_a_secret_inside_the_repo_is_refused(tmp_path):
+    repo = _git_repo(tmp_path)
+    (repo / ".env").write_text("API_KEY=sk-live-should-never-leak\n")
+    os.symlink(repo / ".env", repo / "notes.md")
+    _add_all(repo)
+    ri.refresh(str(repo))
+    assert all(f["path"] != "notes.md" for f in ri._connect(str(repo)).execute("SELECT path FROM files"))
+    with pytest.raises(ValueError):
+        ri.get_slice(str(repo), "notes.md", 1, 1)
+
+
+def test_files_reached_through_a_symlinked_directory_are_refused(tmp_path):
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "lib.py").write_text("def external_lib():\n    pass\n")
+    repo = _git_repo(tmp_path)
+    os.symlink(ext, repo / "vendor")
+    assert ri.resolve_inside(str(repo), "vendor/lib.py") is None
+    with pytest.raises(ValueError):
+        ri.get_slice(str(repo), "vendor/lib.py", 1, 2)
+
+
+def test_a_symlink_indexed_by_an_older_version_is_removed_on_refresh(tmp_path):
+    outside = tmp_path / "outside.py"
+    outside.write_text("def leaked_before_fix():\n    pass\n")
+    repo = _git_repo(tmp_path)
+    os.symlink(outside, repo / "x.py")
+    _add_all(repo)
+    con = ri._connect(str(repo))
+    ri._store_file(con, "x.py", "python", outside.read_text(), "deadbeef", os.stat(outside))  # what 0.6.0 stored
+    con.commit()
+    assert ri.find_symbol(str(repo), "leaked_before_fix") == []  # find_symbol refreshes first, which drops the link
+
+
+# ── git worktrees and concurrency ─────────────────────────────────────────────
+def _git_cmd(*args):
+    import subprocess
+    subprocess.run(["git", *args], check=True, capture_output=True)
+
+
+def _repo_with_worktree(tmp_path):
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git_cmd("init", "-q", str(repo))
+    (repo / ".gitignore").write_text("generated.py\n")
+    (repo / "app.py").write_text("def app():\n    pass\n")
+    _git_cmd("-C", str(repo), "add", "-A")
+    _git_cmd("-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init")
+    wt = tmp_path / "wt"
+    _git_cmd("-C", str(repo), "worktree", "add", "-q", str(wt))
+    (wt / "generated.py").write_text("def should_be_ignored():\n    pass\n")
+    return repo, wt
+
+
+def test_a_git_worktree_is_detected_and_its_gitignore_respected(tmp_path):
+    """In a worktree `.git` is a FILE; 0.6.0 fell back to a plain walk and indexed gitignored files."""
+    _, wt = _repo_with_worktree(tmp_path)
+    assert (wt / ".git").is_file() and ri.in_git_worktree(str(wt))
+    assert sorted(ri.iter_repo_files(str(wt))) == ["app.py"]
+
+
+def test_a_subdirectory_of_a_repo_counts_as_inside_git(tmp_path):
+    repo, _ = _repo_with_worktree(tmp_path)
+    (repo / "pkg").mkdir()
+    assert ri.in_git_worktree(str(repo / "pkg")) and not ri.in_git_worktree(str(tmp_path))
+
+
+def test_index_database_uses_wal_and_a_busy_timeout(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    con = ri._connect(str(tmp_path))
+    assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert con.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
+
+
+def test_a_reader_is_not_blocked_while_another_connection_writes(tmp_path):
+    (tmp_path / "a.py").write_text("def a():\n    pass\n")
+    ri.refresh(str(tmp_path))
+    writer = ri._connect(str(tmp_path))
+    writer.execute("BEGIN IMMEDIATE")  # _connect must not leave a transaction open, or this raises
+    writer.execute("UPDATE files SET size = size")  # an open write transaction, as during a refresh
+    import sqlite3, time
+    r = sqlite3.connect(str(tmp_path / ".smarty" / "index.db"), timeout=0.2)
+    t = time.perf_counter()
+    assert r.execute("SELECT count(*) FROM files").fetchone()[0] == 1
+    assert time.perf_counter() - t < 0.1
+    writer.rollback()

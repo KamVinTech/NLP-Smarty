@@ -284,3 +284,26 @@ def test_sigterm_right_after_a_response_does_not_lose_the_ledger_row(up, tmp_pat
     led = lg.Ledger(db)
     assert len(led.rows()) == 6
     led.close()
+
+
+def test_head_requests_are_relayed_not_rejected(make_gw):
+    """Claude Code probes `HEAD /api/hello`; 0.6.0 answered 501."""
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def do_HEAD(self):
+            self.send_response(200); self.send_header("Content-Length", "42"); self.send_header("X-Up", "yes"); self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port, _ = make_gw(upstream=f"http://127.0.0.1:{srv.server_address[1]}")
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("HEAD", "/api/hello")
+        r = c.getresponse()
+        assert r.status == 200 and r.getheader("X-Up") == "yes" and r.getheader("Content-Length") == "42" and r.read() == b""
+        c.request("HEAD", "/api/hello")  # keep-alive still in sync: no stray body bytes were sent
+        assert c.getresponse().status == 200
+        c.close()
+    finally:
+        srv.shutdown(); srv.server_close()
