@@ -16,6 +16,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import sys
 import time
 
@@ -159,7 +160,10 @@ def process(event: dict) -> dict | None:
     out = ri.build_capsule(root, prompt, token_budget=FIRST_TURN_BUDGET if first else FOLLOWUP_BUDGET,
                            k=5 if first else 3, exclude=delivered, auto_refresh=not tripped, refresh_ms=REFRESH_MS)
     refreshed = out.get("refresh") or {}
-    record_refresh(root, refreshed)
+    try:
+        record_refresh(root, refreshed)
+    except sqlite3.Error:  # bookkeeping only: never lose a capsule that is already built
+        pass
     if tripped or out.get("pending") or refreshed.get("partial"):
         ri.spawn_background_refresh(root)  # finish what did not fit; the next prompt sees it
     log_run({"ts": round(time.time(), 1), "repo": os.path.basename(codecache.index_path(root)),

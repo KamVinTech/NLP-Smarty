@@ -268,3 +268,56 @@ def test_a_query_does_not_hang_behind_a_long_refresh(repo, monkeypatch):
         assert time.monotonic() - t < 1.5
     finally:
         holder.release()
+
+
+def test_many_processes_can_open_a_brand_new_index_at_once(tmp_path):
+    """CI on Linux caught "database is locked" here: switching a fresh database to WAL does not honour busy_timeout."""
+    import threading
+
+    errors = []
+    for trial in range(80):
+        root = tmp_path / f"r{trial}"
+        root.mkdir()
+        gate = threading.Barrier(8)
+
+        def open_index():
+            gate.wait()
+            try:
+                ri._connect(str(root)).close()
+            except sqlite3.Error as exc:
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=open_index) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert errors == []
+
+
+def test_opening_an_existing_index_does_not_write_to_it(repo):
+    ri.refresh(str(repo))
+    writer = ri._connect(str(repo))
+    writer.execute("BEGIN IMMEDIATE")  # hold the write lock, as a long refresh would
+    try:
+        t = time.monotonic()
+        ri._connect(str(repo)).close()
+        assert time.monotonic() - t < 0.5
+    finally:
+        writer.rollback()
+
+
+def test_retry_locked_retries_only_lock_errors():
+    from contextgate_core import dbutil
+
+    calls = []
+
+    def locked_twice():
+        calls.append(1)
+        if len(calls) < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return "done"
+
+    assert dbutil.retry_locked(locked_twice) == "done" and len(calls) == 3
+    with pytest.raises(sqlite3.OperationalError):
+        dbutil.retry_locked(lambda: (_ for _ in ()).throw(sqlite3.OperationalError("no such table: x")))

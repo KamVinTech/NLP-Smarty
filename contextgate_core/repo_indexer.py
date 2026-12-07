@@ -28,7 +28,7 @@ from typing import Any, Iterable, Iterator
 
 from . import codecache, dbutil, gitio, locks
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 INDEX_DIR = ".smarty"  # inside the repo: only hook session files and `init` backups (the index lives in the cache)
 PARSER_VERSIONS = {"python": 1, "ts": 1, "markdown": 1}  # bump on ANY change of a parser's output
 QUERY_LOCK_WAIT = 2.0  # a query waits this long for another refresh, then answers from the current index
@@ -562,9 +562,16 @@ def _connect(root: str) -> sqlite3.Connection:
         if os.path.exists(os.path.join(d, old)):
             os.remove(os.path.join(d, old))
     con = dbutil.connect(codecache.index_path(root))
+    dbutil.retry_locked(lambda: _ensure_schema(con))
+    return con
+
+
+def _ensure_schema(con: sqlite3.Connection) -> None:
     con.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
     row = con.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
-    if row and row["v"] != str(SCHEMA_VERSION):
+    if row and row["v"] == str(SCHEMA_VERSION):
+        return  # the usual case: opening an index must not write to it (queries would contend with each other)
+    if row:
         con.executescript("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS symbols; DROP TABLE IF EXISTS symbols_fts;")
     con.executescript(
         """
@@ -574,11 +581,13 @@ def _connect(root: str) -> sqlite3.Connection:
             start INTEGER, end INTEGER, sig TEXT, doc TEXT, calls TEXT);
         CREATE INDEX IF NOT EXISTS symbols_path ON symbols(path);
         CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(name, sig, doc, path, calls);
+        CREATE TABLE IF NOT EXISTS edges(src TEXT, dst TEXT);
+        CREATE INDEX IF NOT EXISTS edges_src ON edges(src);
+        CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
         """
     )
     con.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (str(SCHEMA_VERSION),))
     con.commit()  # never hand out a connection that already holds the write lock
-    return con
 
 
 def _drop_file(con: sqlite3.Connection, path: str) -> None:
@@ -847,9 +856,6 @@ def _resolve_deps(con: sqlite3.Connection) -> tuple[dict[str, set[str]], dict[st
 def _graph(con: sqlite3.Connection, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, int]]:
     """Imports out of, and number of importers of, the given files. The whole graph is stored and only rebuilt after
     imports or the set of files changed (it used to be recomputed on every query: ~35 ms at 20,000 files)."""
-    con.execute("CREATE TABLE IF NOT EXISTS edges(src TEXT, dst TEXT)")
-    con.execute("CREATE INDEX IF NOT EXISTS edges_src ON edges(src)")
-    con.execute("CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst)")
     if get_meta(con, "graph_stale", "1") == "1":
         deps, indeg = _resolve_deps(con)
         try:

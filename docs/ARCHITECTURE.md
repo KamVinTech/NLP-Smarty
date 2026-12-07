@@ -564,6 +564,8 @@ Hook end to end (new process, stdin to output), synthetic Python repos, macOS:
 | First prompt, unindexed | 70 ms, silent | 87 ms, silent | 115 ms, silent |
 | Just-edited symbol found on the next prompt | yes | yes | yes |
 
+**Concurrency defect found by CI in M1, fixed here:** several processes opening a brand-new index at once could get `database is locked` (switching a database to WAL ignores `busy_timeout`). Opening now retries that step and no longer writes to an existing index. Reproduced locally at 25 failures in 2,400 opens; 0 after the fix.
+
 0.6.1 returned context on that very first prompt by indexing while you waited (0.4 s at 2k files, 3.7 s at 20k). Retrieval on the golden set is unchanged.
 
 ---

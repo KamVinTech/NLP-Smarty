@@ -175,3 +175,15 @@ def test_a_small_unindexed_repo_still_gets_context_on_the_first_prompt(repo, mon
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
     out = hook.process({"session_id": "d", "prompt": "where is save_order defined", "cwd": str(repo)})
     assert "save_order" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_a_locked_index_during_bookkeeping_does_not_lose_the_capsule(repo, monkeypatch):
+    import sqlite3
+
+    def boom(*a):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(hook, "record_refresh", boom)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    out = hook.process({"session_id": "l", "prompt": "where is save_order defined", "cwd": str(repo)})
+    assert "save_order" in out["hookSpecificOutput"]["additionalContext"]
