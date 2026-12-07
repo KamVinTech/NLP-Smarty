@@ -126,10 +126,10 @@ def test_crlf_checkout_still_matches_the_git_blob(repo):
 def test_an_edit_racing_the_refresh_cannot_poison_the_shared_cache(repo, monkeypatch):
     """git says the file holds blob X, but it changed before we read it: the parse must not be stored under X."""
     real = gitio.listing
-    clean, _ = real(str(repo))
+    clean = real(str(repo))[0]
     expected = clean["pay.py"]
     (repo / "pay.py").write_text("def sneaky_edit():\n    pass\n")
-    monkeypatch.setattr(gitio, "listing", lambda root: (clean, set()))
+    monkeypatch.setattr(gitio, "listing", lambda root: (clean, set(), set()))
     ri.refresh(str(repo))
     cache = codecache.ParseCache()
     assert cache.get(expected, "python", ri.PARSER_VERSIONS["python"]) is None

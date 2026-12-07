@@ -169,7 +169,8 @@ Zero-LLM, stdlib-only. Indexes your repo (symbols with line spans, content-check
 ```bash
 python3 smarty_cli.py init --dry-run          # preview every change as a diff
 python3 smarty_cli.py init --agents-md        # hooks + MCP + index (+ static CLAUDE.md/AGENTS.md block)
-python3 smarty_cli.py doctor                  # verify end to end
+python3 smarty_cli.py doctor                  # verify end to end; shows index freshness and hook timings
+python3 smarty_cli.py explain "retry logic"   # which code a query would retrieve, and why
 python3 smarty_cli.py uninstall [--purge]     # remove only what init added
 python3 smarty_cli.py audit --last 10         # where do your sessions' tokens go? (reads Claude Code transcripts)
 ```
@@ -179,6 +180,7 @@ python3 smarty_cli.py audit --last 10         # where do your sessions' tokens g
 - The index never follows symlinks: a path that passes through one is neither indexed nor read (a committed `notes.py -> ~/.ssh/id_rsa` stays invisible), and git worktrees are detected properly, so `.gitignore` applies there too.
 - Hooks go to `.claude/settings.local.json` (machine-specific, git-excluded); `--scope project` shares them. `init` is idempotent, merges into existing JSON (aborts on unparseable files) and keeps one-time backups in `.smarty/backups/`.
 - The hook is fail-open (always exits 0), stdlib-only, never injects the same symbol twice in a session, and stays silent below a confidence gate.
+- **It will not hold your prompt up.** Index refresh inside the hook is limited to 120 ms (newest files first); the rest is finished by a detached background process, and a capsule built meanwhile says `partial`. A large repo with no index yet is indexed entirely in the background. Three slow refreshes in 10 minutes pause inline refreshing for 10 minutes, and a 2 s hard cutoff releases the prompt whatever happens. Measured end to end on synthetic repos, warm p95: 115 ms at 2,000 files, 227 ms at 20,000 (0.6.1: 862 ms), 429 ms at 50,000. A log of timings only (never prompts or file names) is kept in the cache folder.
 - MCP tools: `smarty_get_context`, `smarty_find_symbol`, `smarty_find_references`, `smarty_repo_map`, `smarty_get_slice`, plus the optimizer tools (`smarty_optimize`, `smarty_audit_response`, `smarty_compress_context`, `smarty_compress_tool_schema`). The server's agent-facing instructions are **off by default** (in a live test the agent never used the tools even with them); opt in with `SMARTY_MCP_INSTRUCTIONS=on` in the `env` of `.mcp.json`.
 - Retrieval quality: `python3 eval_retrieval.py --golden` (hand-labelled queries) or without flags (git history). Cost audit: `smarty audit` (`token_audit.py`, weights `--w-cw/--w-cr/--w-out`). A/B tooling: `ab_compare.py` (`simulate` and `transcripts`).
 
