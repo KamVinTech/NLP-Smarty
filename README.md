@@ -164,7 +164,7 @@ Options (`python3 gateway.py -h`): `--host` (default `127.0.0.1`), `--port` (`87
 
 ## Surface 2: repo intelligence for coding agents (`smarty init`)
 
-Zero-LLM, stdlib-only. Indexes your repo (symbols with line spans, hash-checked so spans never go stale) and delivers a small, budgeted `<retrieved_context>` capsule to the agent through a Claude Code `UserPromptSubmit` hook and an optional MCP server.
+Zero-LLM, stdlib-only. Indexes your repo (symbols with line spans, content-checked before they are quoted) and delivers a small, budgeted `<retrieved_context>` capsule to the agent through a Claude Code `UserPromptSubmit` hook and an optional MCP server.
 
 ```bash
 python3 smarty_cli.py init --dry-run          # preview every change as a diff
@@ -175,6 +175,7 @@ python3 smarty_cli.py audit --last 10         # where do your sessions' tokens g
 ```
 
 - **Two install modes, same command.** From a clone, `init` registers the launcher scripts (`<clone>/smarty_hook.py`); from a pip install it registers `python -m contextgate_core.hook` / `-m contextgate_core.mcp_server` using the interpreter that has the package. `doctor` and `uninstall` recognise both.
+- **Cached, incremental index.** The index lives in `~/.cache/contextgate` (or `$CONTEXTGATE_CACHE_DIR`), not in your repository. Parse results are keyed by file content and shared, so a second worktree or branch parses nothing it has seen. For unmodified files git already knows the content hash, so they are not even read. On a synthetic 20,000-file repo a no-change refresh takes about 80 ms (0.6.1: about 700 ms); at 50,000 files about 180 ms. A first index is somewhat slower than in 0.6.1, because results are also written to the shared cache.
 - The index never follows symlinks: a path that passes through one is neither indexed nor read (a committed `notes.py -> ~/.ssh/id_rsa` stays invisible), and git worktrees are detected properly, so `.gitignore` applies there too.
 - Hooks go to `.claude/settings.local.json` (machine-specific, git-excluded); `--scope project` shares them. `init` is idempotent, merges into existing JSON (aborts on unparseable files) and keeps one-time backups in `.smarty/backups/`.
 - The hook is fail-open (always exits 0), stdlib-only, never injects the same symbol twice in a session, and stays silent below a confidence gate.

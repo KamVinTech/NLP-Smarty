@@ -60,7 +60,7 @@ CARTRIDGE = f"""{BEGIN}
 ## NLP-Smarty repo intelligence (auto-managed; edit outside these markers only)
 - MCP tools `smarty_get_context`, `smarty_find_symbol`, `smarty_repo_map`, `smarty_get_slice` query a local symbol index: use them before grepping or reading whole files.
 - A `<retrieved_context>` block may be injected before your turn. It is lexical retrieval and can be incomplete; verify with grep if unsure.
-- The index lives in `.smarty/` (gitignored). Do not edit it.
+- The index lives in `~/.cache/contextgate` (outside the repository); `.smarty/` holds only session files.
 {END}
 """
 
@@ -379,7 +379,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         st = ri.refresh(root)
         info = ri.stats(root)
         print(f"  indexed {info['files']} files / {info['symbols']} symbols "
-              f"({st['reparsed']} parsed, {st['unchanged']} unchanged)")
+              f"({st['parsed']} parsed, {st['cache_hits']} from the shared cache, {st['unchanged']} unchanged)")
     if not a.dry_run:
         print(f"done in {time.perf_counter() - t0:.2f}s - run `smarty doctor` to verify; restart Claude Code to load hooks/MCP")
     return 0
@@ -425,9 +425,10 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         tools = []
     ok &= _check("MCP handshake + tools/list", "smarty_get_context" in tools, f"{len(tools)} tools")
     os.environ.setdefault("SMARTY_LIGHT_TOKENS", "1")
+    from . import codecache  # noqa: WPS433
     from . import repo_indexer as ri  # noqa: WPS433
 
-    info = ri.stats(root) if os.path.isdir(os.path.join(root, ".smarty")) else {"files": 0, "symbols": 0}
+    info = ri.stats(root) if os.path.exists(codecache.index_path(root)) else {"files": 0, "symbols": 0}
     ok &= _check("index built", info["files"] > 0, f"{info['files']} files, {info['symbols']} symbols")
     print("all checks passed" if ok else "some checks FAILED")
     return 0 if ok else 1
@@ -509,6 +510,10 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
         if os.path.isdir(d):
             shutil.rmtree(d)
             print("  removed .smarty/")
+        from . import codecache
+
+        if codecache.remove_index(root):
+            print("  removed the cached index")
     print("uninstalled" if changed or a.purge else "nothing to remove")
     return 0
 
@@ -548,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
     u = sub.add_parser("uninstall", help="remove what init added")
     common(u)
     u.add_argument("--dry-run", action="store_true")
-    u.add_argument("--purge", action="store_true", help="also delete the .smarty/ index")
+    u.add_argument("--purge", action="store_true", help="also delete .smarty/ and this repository's cached index")
     u.set_defaults(fn=cmd_uninstall)
     return ap
 

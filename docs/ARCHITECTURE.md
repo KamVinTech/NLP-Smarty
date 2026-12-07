@@ -508,7 +508,7 @@ Every savings number the product shows must come from here. Protocol, fixed befo
 | Milestone | Content | Ships as |
 |---|---|---|
 | M0 | 0.6.1 bug fixes: **symlink containment (done)**, `.env` gluing (done), tool descriptions out of `strict`, no whitespace-only edits, `HEAD` support, worktree detection via `git rev-parse`, WAL + busy_timeout on the current index | 0.6.1 (small, safe) |
-| M1 | `util/` (sqlite, locks, gitio, timebox) + `codecache/` with L0-L2, migration from `.smarty/index.db`, acceptance tests | 0.7.0 |
+| M1 | **Done** (see §2.18): `dbutil`, `locks`, `gitio`, `codecache` with L0-L2, migration from `.smarty/index.db`, acceptance tests | 0.7.0 |
 | M2 | Context service on the new cache, L3, time-boxed hook, background refresher, doctor metrics | 0.7.0 |
 | M3 | Meter rename and gate default off, ledger v2, pricing, budgets, statusline | 0.8.0 |
 | M4 | Config layering, public API additions, docs | 0.8.0 |
@@ -522,6 +522,27 @@ Each milestone is releasable alone; M0 does not depend on the rest.
 2. Feature attribution: is a per-repository mapping plus an explicit tag enough, or do you need per-session tags?
 3. Cache location: is `~/.cache/contextgate` acceptable, or should it stay inside each repo for portability?
 4. Should the proxy keep the gate at all, or should gating live only in the library?
+
+## 2.18 M1 as built (differences from the plan, and measurements)
+
+| Topic | Planned | Built |
+|---|---|---|
+| Layout | `util/` and `codecache/` sub-packages | Flat modules (`dbutil.py`, `locks.py`, `gitio.py`, `codecache.py`): the package is deliberately flat |
+| Shared cache schema | `blobs` + `symbols` tables | One `parsed(blob_id, lang, parser_v, payload JSON)` table; the per-worktree index keeps the 0.6 tables, so ranking code is unchanged |
+| Change detection | `git status` | `ls-files -s`, `diff-files` and `ls-files --others`, run in parallel (process start-up dominated) |
+| Cache safety | keyed by git blob id | Keyed by the blob id of the bytes actually parsed, so an edit racing a refresh, or a filter, cannot poison other worktrees |
+| In-repo state | none | `.smarty/` still holds hook session files and `init` backups; the index moved out |
+| Query during a long refresh | time-boxed | Waits 2 s, then answers from the current index; capsules verify every quoted file. The time-boxed hook and background refresher are M2 |
+
+Measured on synthetic Python repos (macOS, Apple Silicon), against 0.6.1:
+
+| | 2,000 files | 20,000 files | 50,000 files |
+|---|---|---|---|
+| No-change refresh, p95 | 19 ms (0.6.1: 86 ms) | 80 ms (0.6.1: 720 ms) | 184 ms |
+| First index | 0.47 s (0.6.1: 0.40 s) | 4.2 s (0.6.1: 3.3 s) | 14.2 s |
+| Second worktree (0 parses) | 0.24 s | 2.3 s | 5.5 s |
+
+Against §2.15: the 30 ms target at 2,000 files is met; the **120 ms target at 50,000 files is missed** (184 ms: git's own listing and 50,000 index rows). Candidates for M2: read fewer columns, git `fsmonitor`/untracked cache when enabled. Retrieval on the golden set is identical to 0.6.1 (recall@5 0.944, top-1 0.833).
 
 ---
 
