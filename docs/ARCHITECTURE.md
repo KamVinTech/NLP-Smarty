@@ -509,7 +509,7 @@ Every savings number the product shows must come from here. Protocol, fixed befo
 |---|---|---|
 | M0 | 0.6.1 bug fixes: **symlink containment (done)**, `.env` gluing (done), tool descriptions out of `strict`, no whitespace-only edits, `HEAD` support, worktree detection via `git rev-parse`, WAL + busy_timeout on the current index | 0.6.1 (small, safe) |
 | M1 | **Done** (see §2.18): `dbutil`, `locks`, `gitio`, `codecache` with L0-L2, migration from `.smarty/index.db`, acceptance tests | 0.7.0 |
-| M2 | Context service on the new cache, L3, time-boxed hook, background refresher, doctor metrics | 0.7.0 |
+| M2 | **Done** (see §2.19): stored import graph and git state (instead of L3), time-boxed hook, background refresher, breaker, `explain`, doctor metrics | 0.7.0 |
 | M3 | Meter rename and gate default off, ledger v2, pricing, budgets, statusline | 0.8.0 |
 | M4 | Config layering, public API additions, docs | 0.8.0 |
 | E1 | Evaluation harness (§2.14) and the first full A/B; runs alongside M1-M3 | Required before any savings claim in docs or UI |
@@ -543,6 +543,30 @@ Measured on synthetic Python repos (macOS, Apple Silicon), against 0.6.1:
 | Second worktree (0 parses) | 0.24 s | 2.3 s | 5.5 s |
 
 Against §2.15: the 30 ms target at 2,000 files is met; the **120 ms target at 50,000 files is missed** (184 ms: git's own listing and 50,000 index rows). Candidates for M2: read fewer columns, git `fsmonitor`/untracked cache when enabled. Retrieval on the golden set is identical to 0.6.1 (recall@5 0.944, top-1 0.833).
+
+## 2.19 M2 as built (differences from the plan, and measurements)
+
+| Topic | Planned | Built |
+|---|---|---|
+| L3 query cache | Capsule cached per (query, generation, budget) | **Not built.** Profiling showed ranking spent its time on work repeated for every query: rebuilding the import graph (~34 ms at 20k files) and a second `git status` (~31 ms). Both are now stored, which speeds up every query; an exact-query cache would rarely hit |
+| Provenance | A `why:` line per slice inside the capsule | In `smarty explain` and the search result only: in the capsule it would cost tokens on every prompt and the user never sees it |
+| Partial capsule | Label and list excluded files | Label with the count; listing files costs tokens |
+| Cold start | Time-boxed refresh | A repo with no index and more than 500 files is indexed only in the background (inline it took up to 2 s) |
+| Hard stop | Latency budgets | Plus a 2 s `SIGALRM` cutoff in the hook (POSIX) |
+| Metrics | `metrics.db` per surface | `hook.log` (timings and outcomes only), summarised by `smarty doctor` |
+| MCP budget (1 s) | Time-boxed | Unchanged: explicit tool calls refresh fully (2 s lock wait), accuracy matters more there |
+
+Hook end to end (new process, stdin to output), synthetic Python repos, macOS:
+
+| | 2,000 files | 20,000 files | 50,000 files |
+|---|---|---|---|
+| Warm p95 | 115 ms (0.6.1: 173) | 227 ms (0.6.1: 862) | **429 ms: misses the 300 ms target** |
+| First prompt, unindexed | 70 ms, silent | 87 ms, silent | 115 ms, silent |
+| Just-edited symbol found on the next prompt | yes | yes | yes |
+
+**Concurrency defect found by CI in M1, fixed here:** several processes opening a brand-new index at once could get `database is locked` (switching a database to WAL ignores `busy_timeout`). Opening now retries that step and no longer writes to an existing index. Reproduced locally at 25 failures in 2,400 opens; 0 after the fix.
+
+0.6.1 returned context on that very first prompt by indexing while you waited (0.4 s at 2k files, 3.7 s at 20k). Retrieval on the golden set is unchanged.
 
 ---
 

@@ -430,8 +430,56 @@ def cmd_doctor(a: argparse.Namespace) -> int:
 
     info = ri.stats(root) if os.path.exists(codecache.index_path(root)) else {"files": 0, "symbols": 0}
     ok &= _check("index built", info["files"] > 0, f"{info['files']} files, {info['symbols']} symbols")
+    _report_health(root)
     print("all checks passed" if ok else "some checks FAILED")
     return 0 if ok else 1
+
+
+def _report_health(root: str) -> None:
+    """Informational lines (never fail the check): how fresh the index is and how the hook has been behaving."""
+    from . import codecache
+    from . import repo_indexer as ri
+
+    if not os.path.exists(codecache.index_path(root)):
+        return
+    con = ri._connect(root)
+    try:
+        refreshed = float(ri.get_meta(con, "refreshed_at", "0"))
+        age = f"{max(0.0, time.time() - refreshed):.0f}s ago" if refreshed else "never"
+        pending = int(ri.get_meta(con, "partial", "0"))
+        tripped = time.time() < float(ri.get_meta(con, "breaker_until", "0"))
+        print(f"  [info] index generation {ri.generation(con)}, refreshed {age}, {pending} files pending, "
+              f"inline refresh {'PAUSED (repeatedly slow)' if tripped else 'on'}")
+    finally:
+        con.close()
+    runs = []
+    try:
+        with open(os.path.join(codecache.cache_dir(), "hook.log"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    runs.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    mine = [r for r in runs if r.get("repo") in (None, os.path.basename(codecache.index_path(root)))][-200:]
+    if mine:
+        times = sorted(r.get("ms", 0) for r in mine)
+        bad = sum(r.get("reason") in ("error", "timeout") for r in mine)
+        print(f"  [info] hook, last {len(mine)} runs: p50 {times[len(times) // 2]} ms, "
+              f"p95 {times[int(len(times) * 0.95) if len(times) > 1 else 0]} ms, {bad} errors or timeouts")
+
+
+def cmd_explain(a: argparse.Namespace) -> int:
+    from . import repo_indexer as ri
+
+    res = ri.search(_resolve_root(a.root), a.query, k=a.k)
+    print(f"confidence {res['coverage']} (context is sent only above {ri.MIN_CONFIDENCE} with a strong name match)")
+    for h in res["hits"]:
+        print(f"  {h['score']:8.2f}  {h['path']}:L{h['start']}-{h['end']}  {h['name']}\n            why: {h['why']}")
+    if not res["hits"]:
+        print("  no matching symbols")
+    return 0
 
 
 def cmd_audit(a: argparse.Namespace) -> int:
@@ -550,6 +598,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=helptext)
         sp.add_argument("rest", nargs=argparse.REMAINDER)
         sp.set_defaults(fn=fn)
+    ex = sub.add_parser("explain", help="show which code a query would retrieve, and why")
+    common(ex)
+    ex.add_argument("query")
+    ex.add_argument("--k", type=int, default=5)
+    ex.set_defaults(fn=cmd_explain)
     u = sub.add_parser("uninstall", help="remove what init added")
     common(u)
     u.add_argument("--dry-run", action="store_true")

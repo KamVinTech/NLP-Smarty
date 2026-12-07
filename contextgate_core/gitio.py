@@ -55,17 +55,18 @@ def matches_blob(data: bytes, expected: str) -> bool:
     return blob_id(data) == expected or (b"\r\n" in data and blob_id(data.replace(b"\r\n", b"\n")) == expected)
 
 
-def listing(root: str) -> tuple[dict[str, str], set[str]] | None:
-    """({path: blob_id} for tracked files that match the git index, {paths that must be looked at on disk}).
+def listing(root: str) -> tuple[dict[str, str], set[str], set[str]] | None:
+    """({path: blob_id} for tracked files that match the git index, {paths to look at on disk}, {uncommitted paths}).
 
-    The second set is modified + deleted + untracked-but-not-ignored. Paths are relative to `root`. Symlinks and
-    submodules are omitted. None when git cannot answer (the caller then walks the directory).
+    The second set is modified + deleted + untracked-but-not-ignored; the third also has staged changes (used to rank what
+    you are working on). Paths are relative to `root`. Symlinks and submodules are omitted. None when git cannot answer (the caller then walks the directory).
     """
     outputs = _git_z(root, ("ls-files", "-s", "-z"), ("diff-files", "--name-only", "-z", "--relative"),
-                     ("ls-files", "--others", "--exclude-standard", "-z"))
+                     ("ls-files", "--others", "--exclude-standard", "-z"),
+                     ("diff", "--cached", "--name-only", "-z", "--relative"))
     if outputs is None:
         return None
-    staged, changed, untracked = outputs
+    staged, changed, untracked, cached = outputs
     dirty = set(changed) | set(untracked)
     clean: dict[str, str] = {}
     for entry in staged:
@@ -75,4 +76,4 @@ def listing(root: str) -> tuple[dict[str, str], set[str]] | None:
             dirty.discard(path)
         elif path not in dirty:
             clean[path] = blob
-    return clean, dirty
+    return clean, dirty, dirty | set(cached)

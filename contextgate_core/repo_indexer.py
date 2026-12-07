@@ -21,13 +21,14 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from typing import Any, Iterable, Iterator
 
 from . import codecache, dbutil, gitio, locks
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 INDEX_DIR = ".smarty"  # inside the repo: only hook session files and `init` backups (the index lives in the cache)
 PARSER_VERSIONS = {"python": 1, "ts": 1, "markdown": 1}  # bump on ANY change of a parser's output
 QUERY_LOCK_WAIT = 2.0  # a query waits this long for another refresh, then answers from the current index
@@ -561,9 +562,16 @@ def _connect(root: str) -> sqlite3.Connection:
         if os.path.exists(os.path.join(d, old)):
             os.remove(os.path.join(d, old))
     con = dbutil.connect(codecache.index_path(root))
+    dbutil.retry_locked(lambda: _ensure_schema(con))
+    return con
+
+
+def _ensure_schema(con: sqlite3.Connection) -> None:
     con.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
     row = con.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
-    if row and row["v"] != str(SCHEMA_VERSION):
+    if row and row["v"] == str(SCHEMA_VERSION):
+        return  # the usual case: opening an index must not write to it (queries would contend with each other)
+    if row:
         con.executescript("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS symbols; DROP TABLE IF EXISTS symbols_fts;")
     con.executescript(
         """
@@ -573,11 +581,13 @@ def _connect(root: str) -> sqlite3.Connection:
             start INTEGER, end INTEGER, sig TEXT, doc TEXT, calls TEXT);
         CREATE INDEX IF NOT EXISTS symbols_path ON symbols(path);
         CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(name, sig, doc, path, calls);
+        CREATE TABLE IF NOT EXISTS edges(src TEXT, dst TEXT);
+        CREATE INDEX IF NOT EXISTS edges_src ON edges(src);
+        CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
         """
     )
     con.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (str(SCHEMA_VERSION),))
     con.commit()  # never hand out a connection that already holds the write lock
-    return con
 
 
 def _drop_file(con: sqlite3.Connection, path: str) -> None:
@@ -623,17 +633,17 @@ def _same_stat(row: sqlite3.Row, st: os.stat_result) -> bool:
 
 
 def refresh(root: str, con: sqlite3.Connection | None = None, deadline_ms: float | None = None,
-            wait: float | None = None) -> dict[str, int]:
+            wait: float | None = None, min_files: int = 0) -> dict[str, int]:
     """Bring this worktree's index up to date, parsing only content no worktree has parsed before.
 
-    `deadline_ms` time-boxes the work (newest files first); what is left is reported as `partial` and picked up by the
-    next call. If another process is already refreshing, this waits `wait` seconds (default 10, or 0 when time-boxed) and
+    `deadline_ms` time-boxes the work (newest files first, and at least `min_files` of them, so a file you just edited
+    is indexed even when listing a huge repository uses up the budget); what is left is reported as `partial`. If another process is already refreshing, this waits `wait` seconds (default 10, or 0 when time-boxed) and
     then returns with `locked` set and nothing done.
     """
     t0 = time.monotonic()
     root = os.path.abspath(root)
     stats = {"scanned": 0, "reparsed": 0, "unchanged": 0, "removed": 0, "parsed": 0, "cache_hits": 0,
-             "partial": 0, "locked": 0}
+             "partial": 0, "locked": 0, "ms": 0}
     lock = locks.FileLock(codecache.index_path(root) + ".lock")
     if not lock.acquire(timeout=wait if wait is not None else (10.0 if deadline_ms is None else 0.0)):
         stats["locked"] = 1
@@ -645,7 +655,8 @@ def refresh(root: str, con: sqlite3.Connection | None = None, deadline_ms: float
         existing = {r["path"]: r for r in con.execute("SELECT * FROM files")}
 
         listed = gitio.listing(root) if in_git_worktree(root) else None
-        clean, to_stat = listed if listed is not None else ({}, set(_walk(root)))
+        clean, to_stat, uncommitted = listed if listed is not None else ({}, set(_walk(root)), set())
+        graph_changed = False
 
         seen: set[str] = set()
         todo: list[tuple[str, str | None, str, os.stat_result]] = []  # (path, hash from git or None, full path, stat)
@@ -681,11 +692,12 @@ def refresh(root: str, con: sqlite3.Connection | None = None, deadline_ms: float
         for gone in set(existing) - seen:
             _drop_file(con, gone)
             stats["removed"] += 1
+            graph_changed = True
 
         todo.sort(key=lambda t: -t[3].st_mtime_ns)  # what you just edited matters most if time runs out
         used: list[tuple[str, str, int]] = []
         for n, (rel, expected, full, st) in enumerate(todo):
-            if deadline_ms is not None and (time.monotonic() - t0) * 1000 >= deadline_ms:
+            if deadline_ms is not None and n >= min_files and (time.monotonic() - t0) * 1000 >= deadline_ms:
                 stats["partial"] = len(todo) - n
                 break
             lang = LANG_BY_EXT[os.path.splitext(rel)[1].lower()]
@@ -715,6 +727,9 @@ def refresh(root: str, con: sqlite3.Connection | None = None, deadline_ms: float
                     stats["cache_hits"] += 1
             else:
                 stats["cache_hits"] += 1
+            old = existing.get(rel)
+            if old is None or old["imports"] != json.dumps(payload["imports"]):
+                graph_changed = True  # a file appeared or changed what it imports; most edits do neither
             _insert_file(con, rel, lang, payload, key, st)
             used.append((key, lang, version))
             stats["reparsed"] += 1
@@ -724,12 +739,17 @@ def refresh(root: str, con: sqlite3.Connection | None = None, deadline_ms: float
 
         if stats["reparsed"] or stats["removed"]:
             con.execute("INSERT OR REPLACE INTO meta VALUES('generation', ?)", (str(generation(con) + 1),))
-        con.execute("INSERT OR REPLACE INTO meta VALUES('partial', ?)", (str(stats["partial"]),))
+        _set_meta(con, "partial", str(stats["partial"]))
+        _set_meta(con, "modified", json.dumps(sorted(uncommitted)))
+        _set_meta(con, "refreshed_at", str(time.time()))
+        if graph_changed:
+            _set_meta(con, "graph_stale", "1")
         con.commit()
         if cache is not None:
             cache.touch(used)
             if stats["parsed"]:
                 cache.evict()
+        stats["ms"] = int((time.monotonic() - t0) * 1000)
         return stats
     finally:
         if cache is not None:
@@ -739,10 +759,35 @@ def refresh(root: str, con: sqlite3.Connection | None = None, deadline_ms: float
         lock.release()
 
 
+def get_meta(con: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = con.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+    return row["v"] if row else default
+
+
+def _set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
+    con.execute("INSERT OR REPLACE INTO meta VALUES(?, ?)", (key, value))
+
+
 def generation(con: sqlite3.Connection) -> int:
     """Increases whenever the indexed content changes."""
-    row = con.execute("SELECT v FROM meta WHERE k='generation'").fetchone()
-    return int(row["v"]) if row else 0
+    return int(get_meta(con, "generation", "0"))
+
+
+def spawn_background_refresh(root: str) -> bool:
+    """Finish indexing in a detached process. False if a refresh is already running (or the process cannot start)."""
+    probe = locks.FileLock(codecache.index_path(root) + ".lock")
+    if not probe.acquire():
+        return False
+    probe.release()
+    package_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # works from a clone and a pip install
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [package_parent, os.environ.get("PYTHONPATH")]))}
+    options: dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {"creationflags": 0x00000008}
+    try:
+        subprocess.Popen([sys.executable, "-m", "contextgate_core.repo_indexer", "--root", root, "index"], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+    except OSError:
+        return False
+    return True
 
 
 def is_current(root: str, con: sqlite3.Connection, rel: str) -> bool:
@@ -808,11 +853,33 @@ def _resolve_deps(con: sqlite3.Connection) -> tuple[dict[str, set[str]], dict[st
     return deps, indeg
 
 
+def _graph(con: sqlite3.Connection, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, int]]:
+    """Imports out of, and number of importers of, the given files. The whole graph is stored and only rebuilt after
+    imports or the set of files changed (it used to be recomputed on every query: ~35 ms at 20,000 files)."""
+    if get_meta(con, "graph_stale", "1") == "1":
+        deps, indeg = _resolve_deps(con)
+        try:
+            with con:
+                con.execute("DELETE FROM edges")
+                con.executemany("INSERT INTO edges VALUES(?, ?)", [(a, b) for a, out in deps.items() for b in out])
+                _set_meta(con, "graph_stale", "0")
+        except sqlite3.OperationalError:  # another process is writing: use what we just computed
+            return deps, indeg
+    wanted = sorted(paths)
+    marks = ",".join("?" * len(wanted))
+    out: dict[str, set[str]] = {}
+    for r in con.execute(f"SELECT src, dst FROM edges WHERE src IN ({marks})", wanted):
+        out.setdefault(r["src"], set()).add(r["dst"])
+    counts = {r["dst"]: r["n"] for r in
+              con.execute(f"SELECT dst, COUNT(*) n FROM edges WHERE dst IN ({marks}) GROUP BY dst", wanted)}
+    return out, counts
+
+
 def _graph_multipliers(con: sqlite3.Connection, rows: list[sqlite3.Row], wants_tests: bool) -> dict[int, float]:
     """Per-symbol score multipliers from the call graph, import neighbours and file centrality."""
     if GRAPH_CALLEE_BOOST == 1.0 and IMPORT_NEIGHBOR_BOOST == 1.0 and CENTRALITY_WEIGHT == 0.0:
         return {}
-    deps, indeg = _resolve_deps(con)
+    deps, indeg = _graph(con, {r["path"] for r in rows})
     mult: dict[int, float] = {r["id"]: 1.0 for r in rows}
     by_simple: dict[str, list[int]] = {}
     for r in rows:
@@ -842,19 +909,37 @@ def _graph_multipliers(con: sqlite3.Connection, rows: list[sqlite3.Row], wants_t
     return mult
 
 
+def _why(terms: list[str], alias: dict[str, set[str]], row: sqlite3.Row, modified: bool, graph: float) -> str:
+    """One line saying why a symbol ranked, for `smarty explain` (not sent to the model: it would only cost tokens)."""
+    name = set(tokenize(row["name_text"]))
+    matched = [t for t in terms if _term_hits([t], alias, name)]
+    parts = [f"name matches {', '.join(matched)}" if matched else "matched in signature, doc, path or calls"]
+    if modified:
+        parts.append("uncommitted change")
+    if graph > 1.005:
+        parts.append(f"call/import graph x{graph:.2f}")
+    if _TEST_PATH_RE.search(row["path"]):
+        parts.append("test file")
+    return "; ".join(parts)
+
+
 def search(root: str, query: str, k: int = 5, recency: bool = True, max_per_file: int = MAX_PER_FILE,
-           con: sqlite3.Connection | None = None, auto_refresh: bool = True) -> dict[str, Any]:
-    """Rank symbols for a query. Returns {hits, coverage, terms}."""
+           con: sqlite3.Connection | None = None, auto_refresh: bool = True,
+           refresh_ms: float | None = None) -> dict[str, Any]:
+    """Rank symbols for a query. Returns {hits, coverage, terms, ...}. `refresh_ms` time-boxes the refresh before it."""
     root = os.path.abspath(root)
     own = con is None
     con = con or _connect(root)
-    if auto_refresh:
-        refresh(root, con, wait=QUERY_LOCK_WAIT)
+    refreshed: dict[str, int] = {}
+    if auto_refresh and refresh_ms is not None:
+        refreshed = refresh(root, con, deadline_ms=refresh_ms, min_files=10)
+    elif auto_refresh:
+        refreshed = refresh(root, con, wait=QUERY_LOCK_WAIT)
     terms = list(dict.fromkeys(tokenize(query, drop_stop=True)))
     if not terms:
         if own:
             con.close()
-        return {"hits": [], "coverage": 0.0, "terms": []}
+        return {"hits": [], "coverage": 0.0, "terms": [], "refresh": refreshed, "pending": 0}
     match_alias, alias = expand_terms(terms)  # `alias` (strict) drives gate/coverage; match_alias only widens retrieval
     match_terms = list(dict.fromkeys(terms + [a for t in terms for a in sorted(match_alias.get(t, ()))]))
     match = " OR ".join(f'"{t}"' for t in match_terms)
@@ -871,7 +956,9 @@ def search(root: str, query: str, k: int = 5, recency: bool = True, max_per_file
     wants_tests = any(t.startswith("test") or t in ("spec", "pytest", "fixture") for t in intent_terms)
     wants_docs = any(t in _DOC_QUERY_TERMS for t in intent_terms)
     gmult = _graph_multipliers(con, rows, wants_tests)
-    mods = modified_files(root) if recency else set()
+    stored = get_meta(con, "modified")  # what the last refresh got from git: no second `git status`
+    mods = (set(json.loads(stored)) if stored else modified_files(root)) if recency else set()
+    pending = int(get_meta(con, "partial", "0"))
     ranked = []
     name_hits: dict[int, int] = {}
     for r in rows:
@@ -899,6 +986,7 @@ def search(root: str, query: str, k: int = 5, recency: bool = True, max_per_file
                      "matched": name_hits[r["id"]],  # precision gate: NAME tokens only
                      "matched_any": _term_hits(terms, alias, set(tokenize(r["strict_text"]))),  # name+signature+path
                      "eligible": (wants_tests or not _TEST_PATH_RE.search(r["path"])) and (wants_docs or r["kind"] != "section"),
+                     "why": _why(terms, alias, r, r["path"] in mods, gmult.get(r["id"], 1.0)),
                      "_tokens": set(tokenize(r["fts_text"]))})
     top_tokens: set[str] = set()
     for h in hits[:3]:
@@ -918,7 +1006,7 @@ def search(root: str, query: str, k: int = 5, recency: bool = True, max_per_file
     if own:
         con.close()
     return {"hits": hits, "coverage": round(coverage, 3), "terms": terms, "strong": strong, "needed": needed,
-            "ident_hit": ident_hit}
+            "ident_hit": ident_hit, "refresh": refreshed, "pending": pending}
 
 
 # ── slices & capsule ──────────────────────────────────────────────────────────
@@ -980,18 +1068,21 @@ def _escape_tag(text: str) -> str:
 
 def build_capsule(root: str, query: str, token_budget: int = 450, k: int = 5, body_k: int = 3,
                   max_body_lines: int = 60, min_confidence: float = MIN_CONFIDENCE,
-                  exclude: Iterable[tuple[str, str]] = ()) -> dict[str, Any]:
+                  exclude: Iterable[tuple[str, str]] = (), auto_refresh: bool = True,
+                  refresh_ms: float | None = None) -> dict[str, Any]:
     """Compile a budgeted <retrieved_context> capsule. Empty (with reason) when confidence is too low.
     `exclude` = (path, name) pairs already delivered this session (session ledger dedupe)."""
-    res = search(root, query, k=k + len(list(exclude)))
+    res = search(root, query, k=k + len(list(exclude)), auto_refresh=auto_refresh, refresh_ms=refresh_ms)
     skip = set(exclude)
     hits = [h for h in res["hits"] if (h["path"], h["name"]) not in skip][:k]
     if not hits:
-        return {"capsule": "", "tokens": 0, "confidence": 0.0, "hits": [], "reason": "no_match"}
+        return {"capsule": "", "tokens": 0, "confidence": 0.0, "hits": [], "reason": "no_match",
+                "refresh": res.get("refresh", {}), "pending": res.get("pending", 0)}
     # Gate (all must hold): (a) >=2 distinct query terms hit one non-test symbol's NAME,
     # or the prompt names an exact identifier; (b) overall coverage of the top hits clears min_confidence.
     if not (res["ident_hit"] or res["strong"] >= res["needed"]) or res["coverage"] < min_confidence:
-        return {"capsule": "", "tokens": 0, "confidence": res["coverage"], "hits": hits, "reason": "low_confidence"}
+        return {"capsule": "", "tokens": 0, "confidence": res["coverage"], "hits": hits, "reason": "low_confidence",
+                "refresh": res.get("refresh", {}), "pending": res.get("pending", 0)}
     hits = [h for h in hits if h["matched_any"] >= 1]  # drop zero-match noise from the symbol list
     con = _connect(os.path.abspath(root))
     try:  # verify on read: a file that changed since it was indexed (refresh partial or busy) is not quoted
@@ -1002,7 +1093,8 @@ def build_capsule(root: str, query: str, token_budget: int = 450, k: int = 5, bo
     if not hits:
         return {"capsule": "", "tokens": 0, "confidence": res["coverage"], "hits": [], "reason": "no_match"}
 
-    head = (f'<retrieved_context source="nlp-smarty" confidence="{res["coverage"]}" '
+    stale = f' partial="{res["pending"]} files not indexed yet"' if res.get("pending") else ""
+    head = (f'<retrieved_context source="nlp-smarty" confidence="{res["coverage"]}"{stale} '
             'note="lexical retrieval; may be incomplete - verify with grep if unsure">')
     parts = [head, "symbols:"]
     for h in hits:
@@ -1036,7 +1128,7 @@ def build_capsule(root: str, query: str, token_budget: int = 450, k: int = 5, bo
     parts.append("</retrieved_context>")
     capsule = "\n".join(parts)
     return {"capsule": capsule, "tokens": est_tokens(capsule), "confidence": res["coverage"], "hits": hits,
-            "delivered": delivered, "reason": "ok"}
+            "delivered": delivered, "reason": "ok", "refresh": res.get("refresh", {}), "pending": res.get("pending", 0)}
 
 
 def find_symbol(root: str, name: str, limit: int = 10, con: sqlite3.Connection | None = None) -> list[dict]:
