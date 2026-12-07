@@ -350,3 +350,9 @@ def test_many_processes_can_open_or_upgrade_a_ledger_at_once(tmp_path, old):
         for t in threads:
             t.join()
     assert errors == []
+
+
+def test_a_session_that_cost_nothing_is_not_counted_as_one(led):
+    led.record_session("opened-only", "f", 0.0)
+    led.record_session("worked", "f", 0.12)
+    assert budget.report(led, "f")["claude_code_sessions"] == 1

@@ -127,7 +127,7 @@ def report(ledger: Any, feature: str, prices: dict | None = None) -> dict[str, A
     out: dict[str, Any] = {
         "feature": feature, "spent_usd": round(spent, 6), "budget_usd": budget["usd"] if budget else None,
         "state": state(spent, budget), "hard_limit": bool(budget["hard_limit"]) if budget else False,
-        "claude_code_sessions": sum(1 for s in sessions if not s["proxied"]),
+        "claude_code_sessions": sum(1 for s in sessions if not s["proxied"] and s["cost_last"] + s["cost_carried"] > 0),
         "proxied_requests": len(rows), "unpriced_requests": sum(1 for r in rows if r["cost_usd"] is None and r["up_prompt_tokens"]),
         "typical_request_usd": round(statistics.median(priced[-50:]), 6) if priced else None,
         "last_7_days_usd": round(recent, 6),

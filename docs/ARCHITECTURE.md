@@ -581,7 +581,7 @@ Hook end to end (new process, stdin to output), synthetic Python repos, macOS:
 | Status line registration | Part of `init` | Opt-in `init --statusline`; never replaces an existing status line |
 | Not modelled | | Fast mode, US-only inference, batch discounts, server-tool fees, subscription billing |
 
-Verified: cost math against the worked example on the pricing page; an installed wheel registers the status line, records a session and reports it. **Not verified: a live Claude Code session driving the status line** (the stdin format follows the documentation), and the desktop app, which the status line documentation does not mention.
+Verified: cost math against the worked example on the pricing page; an installed wheel registers the status line, records a session and reports it. Verified on a live terminal Claude Code session (2026-12-07): the status line ran and the session's cost was recorded against the mapped feature. Not verified: the desktop app, which the status line documentation does not mention.
 
 ---
 
