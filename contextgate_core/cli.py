@@ -31,6 +31,7 @@ HOOK_MARK = ("smarty_hook.py", "contextgate_core.hook")
 INDEX_MARK = ("repo_indexer.py", "contextgate_core.repo_indexer")
 MCP_MARK = ("mcp_server.py", "contextgate_core.mcp_server")
 STATUSLINE_MARK = ("smarty_statusline.py", "contextgate_core.statusline")
+STATUSLINE_REFRESH_S = 30
 
 
 def _mentions(marks: tuple[str, ...], text: str) -> bool:
@@ -272,7 +273,8 @@ def _plan_statusline(plan: Plan, root: str, scope: str, python: str, home: str) 
     cur = plan.current(paths[scope])
     settings = json.loads(cur) if cur and cur.strip() else {}
     command = " ".join(shlex.quote(x) for x in Launch(python, home).argv(STATUSLINE_MARK))
-    settings["statusLine"] = {"type": "command", "command": command}
+    # refreshInterval: an idle session would otherwise keep showing the total from before your other sessions spent
+    settings["statusLine"] = {"type": "command", "command": command, "refreshInterval": STATUSLINE_REFRESH_S}
     plan.write(paths[scope], _dump(settings))
     plan.notes.append("status line added: shown by the terminal `claude` once you trust the folder")
     if scope == "local":

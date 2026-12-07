@@ -142,7 +142,7 @@ smarty budget pause login-page | resume | remove
 - **They are list-price estimates.** On a Claude subscription this is not your bill.
 - **Which feature:** `X-ContextGate-Feature` header or `/f/<name>` in the base URL (proxy), `--feature` (proxy) or `$CONTEXTGATE_FEATURE` (status line), then the repository's `budget use` mapping, else `unassigned`. Branch names are not used.
 - **States:** ok, warning (80%), limit, paused. Only a paused budget or a `--hard` one that is used up blocks anything, and only at the proxy: it returns a clear error naming the command that fixes it. A request is never edited or cut short.
-- **Status line caveats:** it is a terminal `claude` feature (it appears after you trust the folder); `init` will not replace a status line you already have. A session going through the local proxy is counted once, by the proxy.
+- **Status line caveats:** it is a terminal `claude` feature (it appears after you trust the folder) and refreshes every 30 s, so idle sessions also show what your other sessions spent; `init` will not replace a status line you already have. A session going through the local proxy is counted once, by the proxy.
 - **Not shown:** "money saved by ContextGate". The only measured savings are the optional gate's (about 0% on Claude Code traffic); the effect of retrieval on cost has not been proven yet.
 
 ---

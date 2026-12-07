@@ -292,7 +292,8 @@ def test_init_statusline_is_opt_in_never_replaces_yours_and_uninstall_removes_it
     assert cli.main(["init", "--root", str(repo), "--no-index"]) == 0
     assert "statusLine" not in json.loads(local.read_text())
     assert cli.main(["init", "--root", str(repo), "--no-index", "--statusline"]) == 0
-    assert "smarty_statusline.py" in json.loads(local.read_text())["statusLine"]["command"]
+    line = json.loads(local.read_text())["statusLine"]
+    assert "smarty_statusline.py" in line["command"] and line["refreshInterval"] == 30 and line["type"] == "command"
     assert cli.main(["uninstall", "--root", str(repo)]) == 0 and not local.exists()
     (home / ".claude").mkdir()
     (home / ".claude" / "settings.json").write_text(json.dumps({"statusLine": {"type": "command", "command": "mine.sh"}}))
