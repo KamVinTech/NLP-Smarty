@@ -22,42 +22,138 @@ import threading
 import time
 from typing import Any
 
-SCHEMA = 1
+from . import dbutil
+
+SCHEMA = 2
 DEFAULT_PATH = os.environ.get("SMARTY_LEDGER") or os.path.join(os.path.expanduser("~"), ".smarty", "ledger.db")
 AUDIT_PASS = 80
 COLS = ("ts", "route", "host", "model", "profile", "stream", "applied", "raw_tokens", "fwd_tokens", "up_prompt_tokens",
         "up_completion_tokens", "gate_ms", "upstream_ms", "status", "fallbacks", "protected_ok", "error", "audit_score",
-        "neg_ok", "entity_ok", "api", "up_cache_read_tokens", "up_cache_write_tokens")
-_ADDED_LATER = {"api": "TEXT", "up_cache_read_tokens": "INTEGER", "up_cache_write_tokens": "INTEGER"}  # migrated into old ledgers
+        "neg_ok", "entity_ok", "api", "up_cache_read_tokens", "up_cache_write_tokens",
+        "feature", "cost_usd", "price_date", "up_cache_write_1h_tokens")
+_ADDED_LATER = {"api": "TEXT", "up_cache_read_tokens": "INTEGER", "up_cache_write_tokens": "INTEGER",  # migrated into old ledgers
+                "feature": "TEXT", "cost_usd": "REAL", "price_date": "TEXT", "up_cache_write_1h_tokens": "INTEGER"}
 DEFAULT_CACHE_MULT = {"read": 0.10, "write": 1.25}  # multipliers on the input price: ASSUMPTIONS, override per model in --prices
 
 
 class Ledger:
-    def __init__(self, path: str = DEFAULT_PATH) -> None:
+    """Your data (unlike the code cache it is never rebuilt or discarded): requests, budgets and per-session costs."""
+
+    def __init__(self, path: str = DEFAULT_PATH, timeout: float = 5.0) -> None:
         self.path = path
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db = sqlite3.connect(path, check_same_thread=False, timeout=timeout)
         self._db.row_factory = sqlite3.Row
         with self._lock:
             if path != ":memory:":  # WAL: cheap commits off the request path, and `stats` can read while the gateway writes
-                self._db.execute("PRAGMA journal_mode=WAL")
+                dbutil.retry_locked(self._enable_wal)
                 self._db.execute("PRAGMA synchronous=NORMAL")
-            self._db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
-            self._db.execute(
-                "CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, ts REAL, route TEXT, host TEXT, model TEXT, "
-                "profile TEXT, stream INTEGER, applied INTEGER, raw_tokens INTEGER, fwd_tokens INTEGER, "
-                "up_prompt_tokens INTEGER, up_completion_tokens INTEGER, gate_ms REAL, upstream_ms REAL, status INTEGER, "
-                "fallbacks INTEGER, protected_ok INTEGER, error TEXT, audit_score INTEGER, neg_ok INTEGER, entity_ok INTEGER, "
-                "api TEXT, up_cache_read_tokens INTEGER, up_cache_write_tokens INTEGER)")
-            have = {r[1] for r in self._db.execute("PRAGMA table_info(requests)")}
-            for col, typ in _ADDED_LATER.items():  # migrate ledgers created before these columns existed
-                if col not in have:
-                    self._db.execute(f"ALTER TABLE requests ADD COLUMN {col} {typ}")
-            self._db.execute("CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts)")
-            self._db.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (str(SCHEMA),))
+            dbutil.retry_locked(self._ensure_schema)
+
+    def _enable_wal(self) -> None:
+        if self._db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            self._db.execute("PRAGMA journal_mode=WAL")
+
+    def _schema_is_current(self) -> bool:
+        try:
+            row = self._db.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            return False
+        return bool(row) and row["v"] == str(SCHEMA)
+
+    def _ensure_schema(self) -> None:
+        if self._schema_is_current():
+            return  # the status line opens the ledger often: opening must not write
+        self._db.execute("BEGIN IMMEDIATE")  # one upgrader at a time; the others wait, then find it done
+        try:
+            if not self._schema_is_current():
+                self._upgrade()
             self._db.commit()
+        except BaseException:
+            self._db.rollback()
+            raise
+
+    def _upgrade(self) -> None:
+        self._db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, ts REAL, route TEXT, host TEXT, model TEXT, "
+            "profile TEXT, stream INTEGER, applied INTEGER, raw_tokens INTEGER, fwd_tokens INTEGER, "
+            "up_prompt_tokens INTEGER, up_completion_tokens INTEGER, gate_ms REAL, upstream_ms REAL, status INTEGER, "
+            "fallbacks INTEGER, protected_ok INTEGER, error TEXT, audit_score INTEGER, neg_ok INTEGER, entity_ok INTEGER, "
+            "api TEXT, up_cache_read_tokens INTEGER, up_cache_write_tokens INTEGER)")
+        have = {r[1] for r in self._db.execute("PRAGMA table_info(requests)")}
+        for col, typ in _ADDED_LATER.items():
+            if col not in have:
+                self._db.execute(f"ALTER TABLE requests ADD COLUMN {col} {typ}")
+        self._db.execute("CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS requests_feature ON requests(feature)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS budgets(feature TEXT PRIMARY KEY, usd REAL NOT NULL, "
+                         "hard_limit INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, created REAL)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY, feature TEXT, model TEXT, "
+                         "cost_last REAL NOT NULL, cost_carried REAL NOT NULL DEFAULT 0, proxied INTEGER NOT NULL DEFAULT 0, "
+                         "first_seen REAL, updated REAL)")
+        self._db.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (str(SCHEMA),))
+
+    # ── budgets and sessions ──────────────────────────────────────────────────
+    def set_budget(self, feature: str, usd: float, hard_limit: bool = False) -> None:
+        with self._lock:
+            self._db.execute("INSERT INTO budgets(feature, usd, hard_limit, paused, created) VALUES(?,?,?,0,?) "
+                             "ON CONFLICT(feature) DO UPDATE SET usd=excluded.usd, hard_limit=excluded.hard_limit",
+                             (feature, usd, int(hard_limit), time.time()))
+            self._db.commit()
+
+    def pause_budget(self, feature: str, paused: bool) -> bool:
+        with self._lock:
+            n = self._db.execute("UPDATE budgets SET paused=? WHERE feature=?", (int(paused), feature)).rowcount
+            self._db.commit()
+        return n > 0
+
+    def remove_budget(self, feature: str) -> bool:
+        with self._lock:
+            n = self._db.execute("DELETE FROM budgets WHERE feature=?", (feature,)).rowcount
+            self._db.commit()
+        return n > 0
+
+    def budgets(self) -> dict[str, sqlite3.Row]:
+        with self._lock:
+            return {r["feature"]: r for r in self._db.execute("SELECT * FROM budgets ORDER BY feature")}
+
+    def record_session(self, session_id: str, feature: str, cost: float, model: str | None = None,
+                       proxied: bool = False) -> None:
+        """Keep the latest cost Claude Code reported for a session. The counter restarting (lower than before) is added
+        to what was already counted, never lost."""
+        now = time.time()
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO sessions(session_id, feature, model, cost_last, cost_carried, proxied, first_seen, updated) "
+                "VALUES(?,?,?,?,0,?,?,?) ON CONFLICT(session_id) DO UPDATE SET "
+                "cost_carried = cost_carried + CASE WHEN excluded.cost_last < cost_last - 1e-9 THEN cost_last ELSE 0 END, "
+                "cost_last = excluded.cost_last, model = excluded.model, proxied = MAX(proxied, excluded.proxied), "
+                "feature = CASE WHEN feature = 'unassigned' THEN excluded.feature ELSE feature END, updated = excluded.updated",
+                (session_id, feature, model, cost, int(proxied), now, now))
+            self._db.commit()
+
+    def sessions(self, feature: str | None = None) -> list[sqlite3.Row]:
+        with self._lock:
+            if feature is None:
+                return self._db.execute("SELECT * FROM sessions").fetchall()
+            return self._db.execute("SELECT * FROM sessions WHERE feature=?", (feature,)).fetchall()
+
+    def feature_rows(self, feature: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._db.execute("SELECT * FROM requests WHERE feature=? ORDER BY ts", (feature,)).fetchall()
+
+    def spent(self, feature: str) -> float:
+        """USD counted against a feature: proxied requests, plus Claude Code sessions that did not go through the proxy."""
+        with self._lock:
+            a = self._db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM requests WHERE feature=?", (feature,)).fetchone()[0]
+            b = self._db.execute("SELECT COALESCE(SUM(cost_last + cost_carried), 0) FROM sessions WHERE feature=? AND proxied=0",
+                                 (feature,)).fetchone()[0]
+        return float(a) + float(b)
 
     def record(self, **row: Any) -> None:
         vals = {c: row.get(c) for c in COLS}
@@ -115,6 +211,9 @@ def summarize(rows: list[Any], prices: dict | None = None) -> dict[str, Any]:
         "protected_ok_rate": round(sum(1 for r in rows if r["protected_ok"] in (None, 1)) / n, 4),
         "errors": sum(1 for r in rows if r["error"]), "upstream_errors": sum(1 for r in rows if (r["status"] or 0) >= 400),
     }
+    recorded = [r["cost_usd"] for r in rows if r["cost_usd"] is not None]
+    if recorded:
+        out["usd_recorded"], out["usd_recorded_requests"] = round(sum(recorded), 6), len(recorded)
     aud = [r for r in rows if r["audit_score"] is not None]
     if aud:
         out["audited"] = len(aud)
@@ -166,10 +265,18 @@ def summarize(rows: list[Any], prices: dict | None = None) -> dict[str, Any]:
 def format_summary(s: dict[str, Any]) -> str:
     if not s.get("requests"):
         return "no requests recorded yet"
-    L = [f"requests: {s['requests']}  (gated {s['gated']}, passed through unchanged {s['passthrough']})",
-         f"tokens (estimated): {s['est_tokens_original']} original -> {s['est_tokens_forwarded']} forwarded = "
-         f"{s['est_tokens_saved']} saved ({s['est_saved_pct']}%)"]
-    if s.get("calibration_ratio"):
+    L = [f"requests: {s['requests']}  (gated {s['gated']}, passed through unchanged {s['passthrough']})"]
+    if s["est_tokens_original"]:
+        L.append(f"tokens (estimated): {s['est_tokens_original']} original -> {s['est_tokens_forwarded']} forwarded = "
+                 f"{s['est_tokens_saved']} saved ({s['est_saved_pct']}%)")
+    else:
+        L.append("gate: off (requests forwarded unchanged; turn it on with `serve --gate safe`)")
+    if s.get("usd_recorded") is not None:
+        L.append(f"spend at list price: ${s['usd_recorded']:.4f} over {s['usd_recorded_requests']} priced requests "
+                 "(per feature: `smarty budget show`)")
+    if not s["est_tokens_original"]:
+        pass
+    elif s.get("calibration_ratio"):
         L.append(f"calibration vs provider usage: x{s['calibration_ratio']} over {s['calibration_samples']} requests -> "
                  f"~{s['calibrated_tokens_saved']} provider tokens saved")
     else:

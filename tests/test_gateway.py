@@ -76,6 +76,7 @@ def make_gw(tmp_path, up):
 
     def make(**kw):
         led = lg.Ledger(str(tmp_path / "l.db"))
+        kw.setdefault("profile", "strict")  # these tests exercise the gate; the proxy default is now off
         cfg = gateway.Config(kw.pop("upstream", f"http://127.0.0.1:{up.port}"), ledger=led, **kw)
         srv = gateway.make_server("127.0.0.1", 0, cfg)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
