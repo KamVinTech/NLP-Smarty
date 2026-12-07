@@ -5,6 +5,7 @@ import subprocess
 import pytest
 
 from contextgate_core import cli as cli
+from contextgate_core import codecache
 
 
 @pytest.fixture
@@ -50,7 +51,7 @@ def test_init_creates_expected_files_and_index(repo):
     assert s["enabledMcpjsonServers"] == ["nlp-smarty"]
     assert "mcp_server.py" in json.dumps(jl(repo, ".mcp.json")["mcpServers"]["nlp-smarty"])
     assert cli.BEGIN in (repo / "AGENTS.md").read_text()
-    assert (repo / ".smarty" / "index.db").exists()
+    assert os.path.exists(codecache.index_path(str(repo)))
     # machine-specific local settings are excluded from git without touching .gitignore
     assert not (repo / ".gitignore").exists()
     assert subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", ".claude/settings.local.json"]).returncode == 0
@@ -134,7 +135,7 @@ def test_cartridge_preserves_user_text_and_updates_in_place(repo):
 def test_flags_no_hooks_no_mcp(repo):
     run(repo, "init", "--no-hooks", "--no-mcp")
     assert not (repo / ".claude").exists() and not (repo / ".mcp.json").exists()
-    assert (repo / ".smarty" / "index.db").exists()
+    assert os.path.exists(codecache.index_path(str(repo)))
 
 
 def test_non_git_directory_works(tmp_path, capsys):

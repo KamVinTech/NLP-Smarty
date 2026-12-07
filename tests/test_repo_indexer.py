@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+from contextgate_core import codecache, gitio
 from contextgate_core import repo_indexer as ri
 
 os.environ.setdefault("SMARTY_LIGHT_TOKENS", "1")
@@ -641,7 +642,7 @@ def test_a_reader_is_not_blocked_while_another_connection_writes(tmp_path):
     writer.execute("BEGIN IMMEDIATE")  # _connect must not leave a transaction open, or this raises
     writer.execute("UPDATE files SET size = size")  # an open write transaction, as during a refresh
     import sqlite3, time
-    r = sqlite3.connect(str(tmp_path / ".smarty" / "index.db"), timeout=0.2)
+    r = sqlite3.connect(codecache.index_path(str(tmp_path)), timeout=0.2)
     t = time.perf_counter()
     assert r.execute("SELECT count(*) FROM files").fetchone()[0] == 1
     assert time.perf_counter() - t < 0.1

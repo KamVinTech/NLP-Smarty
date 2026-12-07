@@ -2,9 +2,11 @@
 Zero-LLM repository indexer + task-capsule compiler (Pre-Ingestion Repo Intelligence).
 
 * Python via stdlib `ast` (regex fallback on SyntaxError); TS/JS and Markdown via structural regexes.
-* Stored in `<root>/.smarty/index.db` (stdlib sqlite3 + FTS5 `bm25()`); incremental by mtime/size/sha1.
-* Line spans are never trusted blindly: every query first refreshes changed files, so spans always
-  match the file content hash recorded in the index.
+* One symbol index per worktree under ~/.cache/contextgate (stdlib sqlite3 + FTS5 `bm25()`), built from a parse cache
+  shared by every worktree: content is parsed once per machine (see `codecache`).
+* Change detection asks git for the content hash of unmodified files (no reads); only edited and new files are hashed.
+* Line spans are never trusted blindly: every query refreshes changed files, and a capsule only quotes a file whose
+  content still matches what was indexed.
 * Only `git ls-files` (or a pruned walk) is indexed; secret-looking files are skipped and slices redacted.
 * No network, no LLM, standard library only.
 """
@@ -19,13 +21,17 @@ import math
 import os
 import re
 import sqlite3
-import subprocess
 import sys
+import time
 from typing import Any, Iterable, Iterator
 
-SCHEMA_VERSION = 4
-INDEX_DIR = ".smarty"
-DB_NAME = "index.db"
+from . import codecache, dbutil, gitio, locks
+
+SCHEMA_VERSION = 5
+INDEX_DIR = ".smarty"  # inside the repo: only hook session files and `init` backups (the index lives in the cache)
+PARSER_VERSIONS = {"python": 1, "ts": 1, "markdown": 1}  # bump on ANY change of a parser's output
+QUERY_LOCK_WAIT = 2.0  # a query waits this long for another refresh, then answers from the current index
+RACY_SECONDS = 2.0  # a file written this close to when it was indexed is re-hashed even if its stat looks unchanged
 
 LANG_BY_EXT = {".py": "python", ".ts": "ts", ".tsx": "ts", ".js": "ts", ".jsx": "ts", ".mjs": "ts", ".md": "markdown"}
 IGNORE_DIRS = {
@@ -516,42 +522,31 @@ def parse_file(lang: str, src: str) -> tuple[list[dict], list[str]]:
 
 
 # ── file discovery ────────────────────────────────────────────────────────────
-def _git(root: str, *args: str) -> list[str] | None:
-    try:
-        p = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return p.stdout.splitlines() if p.returncode == 0 else None
+_git = gitio.git
+in_git_worktree = gitio.in_git_worktree
 
 
-_IN_GIT: dict[str, bool] = {}
+def indexable(rel: str) -> bool:
+    parts = rel.split("/")
+    if any(p in IGNORE_DIRS for p in parts[:-1]) or parts[-1] in IGNORE_FILES:
+        return False
+    return os.path.splitext(rel)[1].lower() in LANG_BY_EXT and not SECRET_FILE_RE.search(rel)
 
 
-def in_git_worktree(root: str) -> bool:
-    """True inside any git work tree. `isdir(root/.git)` is wrong for `git worktree` checkouts (there `.git` is a file,
-    and Claude desktop runs every session in one) and for subdirectories of a repository."""
-    key = os.path.abspath(root)
-    if key not in _IN_GIT:
-        _IN_GIT[key] = (_git(key, "rev-parse", "--is-inside-work-tree") or [""])[0].strip() == "true"
-    return _IN_GIT[key]
+def _walk(root: str) -> list[str]:
+    out = []
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in IGNORE_DIRS]
+        out += [os.path.relpath(os.path.join(dp, fn), root).replace(os.sep, "/") for fn in fns]
+    return out
 
 
 def iter_repo_files(root: str) -> Iterator[str]:
     """Yield repo-relative POSIX paths of indexable files (git-tracked + untracked-unignored, else a pruned walk)."""
     listed = _git(root, "ls-files", "--cached", "--others", "--exclude-standard") if in_git_worktree(root) else None
     if listed is None:
-        listed = []
-        for dp, dns, fns in os.walk(root):
-            dns[:] = [d for d in dns if d not in IGNORE_DIRS]
-            for fn in fns:
-                listed.append(os.path.relpath(os.path.join(dp, fn), root).replace(os.sep, "/"))
-    for rel in listed:
-        parts = rel.split("/")
-        if any(p in IGNORE_DIRS for p in parts[:-1]) or parts[-1] in IGNORE_FILES:
-            continue
-        if os.path.splitext(rel)[1].lower() not in LANG_BY_EXT or SECRET_FILE_RE.search(rel):
-            continue
-        yield rel
+        listed = _walk(root)
+    yield from (rel for rel in listed if indexable(rel))
 
 
 # ── storage ───────────────────────────────────────────────────────────────────
@@ -562,27 +557,24 @@ def _connect(root: str) -> sqlite3.Connection:
     if not os.path.exists(gi):
         with open(gi, "w") as f:
             f.write("*\n")
-    con = sqlite3.connect(os.path.join(d, DB_NAME), timeout=2.0)
-    con.row_factory = sqlite3.Row
-    # WAL: the hook, the MCP server and the SessionStart refresher open this database concurrently; readers must not
-    # block on (or be blocked by) a refresh. busy_timeout bounds any wait for the single writer.
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=2000")
-    con.execute("PRAGMA synchronous=NORMAL")
+    for old in ("index.db", "index.db-wal", "index.db-shm"):  # 0.6.x kept the index in the repo; it is derived data
+        if os.path.exists(os.path.join(d, old)):
+            os.remove(os.path.join(d, old))
+    con = dbutil.connect(codecache.index_path(root))
+    con.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+    row = con.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
+    if row and row["v"] != str(SCHEMA_VERSION):
+        con.executescript("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS symbols; DROP TABLE IF EXISTS symbols_fts;")
     con.executescript(
         """
-        CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, sha1 TEXT, mtime_ns INTEGER, size INTEGER,
-            lang TEXT, tokens_raw INTEGER, tokens_skeleton INTEGER, imports TEXT);
+            lang TEXT, tokens_raw INTEGER, tokens_skeleton INTEGER, imports TEXT, ino INTEGER, seen_at REAL, parser_v INTEGER);
         CREATE TABLE IF NOT EXISTS symbols(id INTEGER PRIMARY KEY, path TEXT, name TEXT, kind TEXT,
             start INTEGER, end INTEGER, sig TEXT, doc TEXT, calls TEXT);
         CREATE INDEX IF NOT EXISTS symbols_path ON symbols(path);
         CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(name, sig, doc, path, calls);
         """
     )
-    row = con.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
-    if row and row["v"] != str(SCHEMA_VERSION):
-        con.executescript("DELETE FROM files; DELETE FROM symbols; DELETE FROM symbols_fts;")
     con.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (str(SCHEMA_VERSION),))
     con.commit()  # never hand out a connection that already holds the write lock
     return con
@@ -595,14 +587,24 @@ def _drop_file(con: sqlite3.Connection, path: str) -> None:
     con.execute("DELETE FROM files WHERE path=?", (path,))
 
 
-def _store_file(con: sqlite3.Connection, rel: str, lang: str, src: str, sha1: str, st: os.stat_result) -> None:
+def _parse_payload(lang: str, src: str) -> dict[str, Any]:
+    """Everything that depends only on a file's content. A parser crash is contained to that one file."""
+    try:
+        syms, imports = parse_file(lang, src)
+        error = ""
+    except Exception as exc:  # quarantined: indexed with no symbols; a parser version bump retries it
+        syms, imports, error = [], [], type(exc).__name__
+    return {"symbols": syms, "imports": imports, "tokens": est_tokens(src),
+            "skeleton": sum(est_tokens(s["sig"]) + 2 for s in syms), "error": error}
+
+
+def _insert_file(con: sqlite3.Connection, rel: str, lang: str, payload: dict[str, Any], sha1: str, st: os.stat_result) -> None:
     _drop_file(con, rel)
-    syms, imports = parse_file(lang, src)
-    skeleton = sum(est_tokens(s["sig"]) + 2 for s in syms)
-    con.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,?)",
-                (rel, sha1, st.st_mtime_ns, st.st_size, lang, est_tokens(src), skeleton, json.dumps(imports)))
+    con.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (rel, sha1, st.st_mtime_ns, st.st_size, lang, payload["tokens"], payload["skeleton"],
+                 json.dumps(payload["imports"]), st.st_ino, time.time(), PARSER_VERSIONS[lang]))
     path_tokens = " ".join(tokenize(rel.replace("/", " ").replace(".", " ")))
-    for s in syms:
+    for s in payload["symbols"]:
         cur = con.execute("INSERT INTO symbols(path,name,kind,start,end,sig,doc,calls) VALUES(?,?,?,?,?,?,?,?)",
                           (rel, s["name"], s["kind"], s["start"], s["end"], s["sig"], s["doc"], json.dumps(s["calls"])))
         con.execute("INSERT INTO symbols_fts(rowid,name,sig,doc,path,calls) VALUES(?,?,?,?,?,?)",
@@ -610,48 +612,152 @@ def _store_file(con: sqlite3.Connection, rel: str, lang: str, src: str, sha1: st
                      " ".join(tokenize(s["doc"])), path_tokens, " ".join(tokenize(" ".join(s["calls"])))))
 
 
-def refresh(root: str, con: sqlite3.Connection | None = None) -> dict[str, int]:
-    """Incrementally sync the index with the working tree. Cheap when nothing changed (stat only)."""
+def _store_file(con: sqlite3.Connection, rel: str, lang: str, src: str, sha1: str, st: os.stat_result) -> None:
+    _insert_file(con, rel, lang, _parse_payload(lang, src), sha1, st)
+
+
+def _same_stat(row: sqlite3.Row, st: os.stat_result) -> bool:
+    """The file looks untouched AND was not written so close to indexing that a second write could hide (racy)."""
+    return (row["mtime_ns"] == st.st_mtime_ns and row["size"] == st.st_size and row["ino"] == st.st_ino
+            and row["seen_at"] - st.st_mtime_ns / 1e9 > RACY_SECONDS)
+
+
+def refresh(root: str, con: sqlite3.Connection | None = None, deadline_ms: float | None = None,
+            wait: float | None = None) -> dict[str, int]:
+    """Bring this worktree's index up to date, parsing only content no worktree has parsed before.
+
+    `deadline_ms` time-boxes the work (newest files first); what is left is reported as `partial` and picked up by the
+    next call. If another process is already refreshing, this waits `wait` seconds (default 10, or 0 when time-boxed) and
+    then returns with `locked` set and nothing done.
+    """
+    t0 = time.monotonic()
     root = os.path.abspath(root)
+    stats = {"scanned": 0, "reparsed": 0, "unchanged": 0, "removed": 0, "parsed": 0, "cache_hits": 0,
+             "partial": 0, "locked": 0}
+    lock = locks.FileLock(codecache.index_path(root) + ".lock")
+    if not lock.acquire(timeout=wait if wait is not None else (10.0 if deadline_ms is None else 0.0)):
+        stats["locked"] = 1
+        return stats
     own = con is None
-    con = con or _connect(root)
-    existing = {r["path"]: r for r in con.execute("SELECT path, sha1, mtime_ns, size FROM files")}
-    seen: set[str] = set()
-    stats = {"scanned": 0, "reparsed": 0, "unchanged": 0, "removed": 0}
-    for rel in iter_repo_files(root):
-        full = resolve_inside(root, rel)
-        if full is None:  # symlink, escape or secret: never indexed (and dropped below if it was before)
-            continue
-        try:
-            st = os.stat(full)
-        except OSError:
-            continue
-        if st.st_size > MAX_FILE_BYTES:
-            continue
-        seen.add(rel)
-        stats["scanned"] += 1
-        old = existing.get(rel)
-        if old and old["mtime_ns"] == st.st_mtime_ns and old["size"] == st.st_size:
-            stats["unchanged"] += 1
-            continue
-        try:
-            raw = open(full, "rb").read()
-        except OSError:
-            continue
-        sha1 = hashlib.sha1(raw).hexdigest()
-        if old and old["sha1"] == sha1:
-            con.execute("UPDATE files SET mtime_ns=?, size=? WHERE path=?", (st.st_mtime_ns, st.st_size, rel))
-            stats["unchanged"] += 1
-            continue
-        _store_file(con, rel, LANG_BY_EXT[os.path.splitext(rel)[1].lower()], raw.decode("utf-8", "replace"), sha1, st)
-        stats["reparsed"] += 1
-    for gone in set(existing) - seen:
-        _drop_file(con, gone)
-        stats["removed"] += 1
-    con.commit()
-    if own:
-        con.close()
-    return stats
+    cache = None
+    try:
+        con = con or _connect(root)
+        existing = {r["path"]: r for r in con.execute("SELECT * FROM files")}
+
+        listed = gitio.listing(root) if in_git_worktree(root) else None
+        clean, to_stat = listed if listed is not None else ({}, set(_walk(root)))
+
+        seen: set[str] = set()
+        todo: list[tuple[str, str | None, str, os.stat_result]] = []  # (path, hash from git or None, full path, stat)
+        for rel, blob in clean.items():  # L0: git vouches for the content, so unchanged files are not even stat'ed
+            if not indexable(rel):
+                continue
+            row = existing.get(rel)
+            if row is not None and row["sha1"] == blob and row["parser_v"] == PARSER_VERSIONS[row["lang"]]:
+                seen.add(rel)
+                stats["unchanged"] += 1
+                continue
+            to_stat.add(rel)
+        for rel in to_stat:
+            if not indexable(rel):
+                continue
+            full = resolve_inside(root, rel)  # symlink, escape or secret: never indexed (dropped below if it was)
+            if full is None:
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if st.st_size > MAX_FILE_BYTES:
+                continue
+            seen.add(rel)
+            row = existing.get(rel)
+            if (rel not in clean and row is not None and _same_stat(row, st)  # L1
+                    and row["parser_v"] == PARSER_VERSIONS[row["lang"]]):
+                stats["unchanged"] += 1
+                continue
+            todo.append((rel, clean.get(rel), full, st))
+
+        for gone in set(existing) - seen:
+            _drop_file(con, gone)
+            stats["removed"] += 1
+
+        todo.sort(key=lambda t: -t[3].st_mtime_ns)  # what you just edited matters most if time runs out
+        used: list[tuple[str, str, int]] = []
+        for n, (rel, expected, full, st) in enumerate(todo):
+            if deadline_ms is not None and (time.monotonic() - t0) * 1000 >= deadline_ms:
+                stats["partial"] = len(todo) - n
+                break
+            lang = LANG_BY_EXT[os.path.splitext(rel)[1].lower()]
+            version = PARSER_VERSIONS[lang]
+            cache = cache or codecache.ParseCache()
+            key, payload = expected, cache.get(expected, lang, version) if expected else None  # L2 without reading
+            if payload is None:
+                try:
+                    with open(full, "rb") as f:
+                        raw = f.read()
+                except OSError:
+                    continue
+                # key the cache by what was actually read, so an edit racing this refresh cannot poison other worktrees
+                key = expected if expected and gitio.matches_blob(raw, expected) else gitio.blob_id(raw)
+                row = existing.get(rel)
+                if row is not None and row["sha1"] == key and row["parser_v"] == version:  # touched, same content
+                    con.execute("UPDATE files SET mtime_ns=?, size=?, ino=?, seen_at=? WHERE path=?",
+                                (st.st_mtime_ns, st.st_size, st.st_ino, time.time(), rel))
+                    stats["unchanged"] += 1
+                    continue
+                payload = cache.get(key, lang, version)
+                if payload is None:
+                    payload = _parse_payload(lang, raw.decode("utf-8", "replace"))
+                    cache.put(key, lang, version, payload)
+                    stats["parsed"] += 1
+                else:
+                    stats["cache_hits"] += 1
+            else:
+                stats["cache_hits"] += 1
+            _insert_file(con, rel, lang, payload, key, st)
+            used.append((key, lang, version))
+            stats["reparsed"] += 1
+            if stats["reparsed"] % 200 == 0:
+                con.commit()
+        stats["scanned"] = len(seen)
+
+        if stats["reparsed"] or stats["removed"]:
+            con.execute("INSERT OR REPLACE INTO meta VALUES('generation', ?)", (str(generation(con) + 1),))
+        con.execute("INSERT OR REPLACE INTO meta VALUES('partial', ?)", (str(stats["partial"]),))
+        con.commit()
+        if cache is not None:
+            cache.touch(used)
+            if stats["parsed"]:
+                cache.evict()
+        return stats
+    finally:
+        if cache is not None:
+            cache.close()
+        if own and con is not None:
+            con.close()
+        lock.release()
+
+
+def generation(con: sqlite3.Connection) -> int:
+    """Increases whenever the indexed content changes."""
+    row = con.execute("SELECT v FROM meta WHERE k='generation'").fetchone()
+    return int(row["v"]) if row else 0
+
+
+def is_current(root: str, con: sqlite3.Connection, rel: str) -> bool:
+    """Does the file on disk still hold exactly what was indexed? Checked right before quoting it."""
+    row = con.execute("SELECT * FROM files WHERE path=?", (rel,)).fetchone()
+    full = resolve_inside(root, rel)
+    if row is None or full is None:
+        return False
+    try:
+        if _same_stat(row, os.stat(full)):
+            return True
+        with open(full, "rb") as f:
+            return gitio.matches_blob(f.read(), row["sha1"])
+    except OSError:
+        return False
 
 
 # ── retrieval ─────────────────────────────────────────────────────────────────
@@ -743,7 +849,7 @@ def search(root: str, query: str, k: int = 5, recency: bool = True, max_per_file
     own = con is None
     con = con or _connect(root)
     if auto_refresh:
-        refresh(root, con)
+        refresh(root, con, wait=QUERY_LOCK_WAIT)
     terms = list(dict.fromkeys(tokenize(query, drop_stop=True)))
     if not terms:
         if own:
@@ -887,6 +993,12 @@ def build_capsule(root: str, query: str, token_budget: int = 450, k: int = 5, bo
     if not (res["ident_hit"] or res["strong"] >= res["needed"]) or res["coverage"] < min_confidence:
         return {"capsule": "", "tokens": 0, "confidence": res["coverage"], "hits": hits, "reason": "low_confidence"}
     hits = [h for h in hits if h["matched_any"] >= 1]  # drop zero-match noise from the symbol list
+    con = _connect(os.path.abspath(root))
+    try:  # verify on read: a file that changed since it was indexed (refresh partial or busy) is not quoted
+        current = {p: is_current(root, con, p) for p in {h["path"] for h in hits}}
+    finally:
+        con.close()
+    hits = [h for h in hits if current[h["path"]]]
     if not hits:
         return {"capsule": "", "tokens": 0, "confidence": res["coverage"], "hits": [], "reason": "no_match"}
 
@@ -932,7 +1044,7 @@ def find_symbol(root: str, name: str, limit: int = 10, con: sqlite3.Connection |
     root = os.path.abspath(root)
     own = con is None
     con = con or _connect(root)
-    refresh(root, con)
+    refresh(root, con, wait=QUERY_LOCK_WAIT)
     n = name.strip()
     rows = con.execute(
         "SELECT path,name,kind,start,end,sig FROM symbols WHERE lower(name)=lower(?) "
@@ -962,7 +1074,7 @@ def find_references(root: str, name: str, limit: int = 40, token_budget: int = 7
         raise ValueError("name must be an identifier such as 'click' or 'BasePage.click'")
     own = con is None
     con = con or _connect(root)
-    refresh(root, con)
+    refresh(root, con, wait=QUERY_LOCK_WAIT)
     dotted = len(parts) > 1
     defs = [dict(r) for r in con.execute(
         "SELECT path,name,kind,start,end,sig FROM symbols WHERE name=? OR (? = 0 AND name LIKE ? ESCAPE '\\') "
@@ -1098,7 +1210,7 @@ def repo_map(root: str, token_budget: int = 800) -> str:
     """Compact file -> top-level symbols map (modified files first). Stops at the token budget."""
     root = os.path.abspath(root)
     con = _connect(root)
-    refresh(root, con)
+    refresh(root, con, wait=QUERY_LOCK_WAIT)
     mods = modified_files(root)
     files = con.execute("SELECT path, lang, tokens_raw FROM files").fetchall()
     top = {}
