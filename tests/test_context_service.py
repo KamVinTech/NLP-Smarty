@@ -187,3 +187,13 @@ def test_a_locked_index_during_bookkeeping_does_not_lose_the_capsule(repo, monke
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
     out = hook.process({"session_id": "l", "prompt": "where is save_order defined", "cwd": str(repo)})
     assert "save_order" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_a_terminal_command_run_from_the_chat_gets_no_context(repo, monkeypatch):
+    """`!cmd` arrives wrapped in <bash-input>/<bash-stdout>: not a question, so injecting code would only cost tokens."""
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    ran = ("<bash-input>smarty budget set save_order --usd 5</bash-input><bash-stdout>budget for save_order create_order"
+           "</bash-stdout><bash-stderr></bash-stderr>")
+    assert hook.process({"session_id": "sh", "prompt": ran, "cwd": str(repo)}) is None
+    typed = ran + " where is save_order defined"
+    assert "save_order" in hook.process({"session_id": "sh2", "prompt": typed, "cwd": str(repo)})["hookSpecificOutput"]["additionalContext"]

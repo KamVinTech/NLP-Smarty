@@ -124,7 +124,7 @@ def _gc(root: str) -> None:
         pass
 
 
-_WRAPPERS = re.compile(r"<(system-reminder|ide_[a-z_]+|command-[a-z-]+)>.*?</\1>", re.S)
+_WRAPPERS = re.compile(r"<(system-reminder|ide_[a-z_]+|command-[a-z-]+|bash-(?:input|stdout|stderr))>.*?</\1>", re.S)
 
 
 def clean_prompt(prompt: str) -> str:
