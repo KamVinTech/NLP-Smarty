@@ -9,7 +9,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHERS = {"smarty_cli": "cli", "smarty_hook": "hook", "bridge_server": "bridge", "gateway": "gateway", "ledger": "ledger",
              "gate_bench": "gate_bench", "mcp_server": "mcp_server", "repo_indexer": "repo_indexer", "token_audit": "token_audit",
-             "ab_compare": "ab_compare", "eval_retrieval": "eval_retrieval"}
+             "ab_compare": "ab_compare", "eval_retrieval": "eval_retrieval", "smarty_statusline": "statusline"}
 
 
 def test_no_flat_engine_modules_remain_at_the_root():

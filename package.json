@@ -22,7 +22,7 @@
     "zero-llm",
     "deterministic"
   ],
-  "version": "0.7.0",
+  "version": "0.8.0",
   "engines": {
     "vscode": "^1.90.0"
   },

@@ -30,6 +30,8 @@ SERVER_NAME = "nlp-smarty"
 HOOK_MARK = ("smarty_hook.py", "contextgate_core.hook")
 INDEX_MARK = ("repo_indexer.py", "contextgate_core.repo_indexer")
 MCP_MARK = ("mcp_server.py", "contextgate_core.mcp_server")
+STATUSLINE_MARK = ("smarty_statusline.py", "contextgate_core.statusline")
+STATUSLINE_REFRESH_S = 30
 
 
 def _mentions(marks: tuple[str, ...], text: str) -> bool:
@@ -257,6 +259,28 @@ def _plan_git_exclude(plan: Plan, root: str, rel: str) -> None:
         plan.write(ex, cur + ("" if cur.endswith("\n") or not cur else "\n") + entry + "\n")
 
 
+def _plan_statusline(plan: Plan, root: str, scope: str, python: str, home: str) -> None:
+    """Only if you have no status line anywhere: a repository-level one would silently replace yours."""
+    paths = _settings_paths(root)
+    user = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+    for path in (user, paths["project"], paths["local"]):
+        settings = _load_json(path) or {}
+        if "statusLine" in settings:
+            ours = _mentions(STATUSLINE_MARK, json.dumps(settings["statusLine"]))
+            plan.notes.append(f"status line already set in {path}" + (" - left as is" if ours else
+                              " - not replacing yours; to show budgets, call `smarty-statusline` from it"))
+            return
+    cur = plan.current(paths[scope])
+    settings = json.loads(cur) if cur and cur.strip() else {}
+    command = " ".join(shlex.quote(x) for x in Launch(python, home).argv(STATUSLINE_MARK))
+    # refreshInterval: an idle session would otherwise keep showing the total from before your other sessions spent
+    settings["statusLine"] = {"type": "command", "command": command, "refreshInterval": STATUSLINE_REFRESH_S}
+    plan.write(paths[scope], _dump(settings))
+    plan.notes.append("status line added: shown by the terminal `claude` once you trust the folder")
+    if scope == "local":
+        _plan_git_exclude(plan, root, os.path.join(".claude", "settings.local.json"))
+
+
 # ── MCP ───────────────────────────────────────────────────────────────────────
 def _plan_mcp(plan: Plan, root: str, python: str, home: str, scope: str) -> None:
     path = os.path.join(root, ".mcp.json")
@@ -355,6 +379,8 @@ def cmd_init(a: argparse.Namespace) -> int:
         _plan_hooks(plan, root, a.scope, python, home)
     if not a.no_mcp:
         _plan_mcp(plan, root, python, home, a.scope)
+    if a.statusline:
+        _plan_statusline(plan, root, a.scope, python, home)
     if a.agents_md:
         tgt = _cartridge_target(root, a.agents_md)
         new = _with_block(plan.current(tgt))
@@ -482,6 +508,67 @@ def cmd_explain(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_budget(a: argparse.Namespace) -> int:
+    from . import budget, pricing
+    from . import ledger as lg
+
+    if a.action != "show" and not budget.valid_name(a.name):
+        print("error: give a feature name (letters, digits, . _ - ; at most 64)", file=sys.stderr)
+        return 2
+    if a.action == "use":
+        try:
+            budget.map_repository(_resolve_root(a.root), a.name)
+        except (ValueError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"work in {_resolve_root(a.root)} now counts against '{a.name}'")
+        return 0
+    led = lg.Ledger(a.ledger or os.environ.get("SMARTY_LEDGER") or lg.DEFAULT_PATH)
+    try:
+        if a.action == "set":
+            if a.usd is None or not a.usd > 0:
+                print("error: budget set needs --usd with a positive amount", file=sys.stderr)
+                return 2
+            led.set_budget(a.name, a.usd, a.hard)
+            kind = "hard limit: the proxy refuses requests once it is used up" if a.hard else "warning only"
+            print(f"budget for '{a.name}': ${a.usd:.2f} ({kind})")
+            print("count work against it with `smarty budget use " + a.name + "` in the repository")
+        elif a.action in ("pause", "resume", "remove"):
+            done = led.remove_budget(a.name) if a.action == "remove" else led.pause_budget(a.name, a.action == "pause")
+            if not done:
+                print(f"error: no budget named '{a.name}'", file=sys.stderr)
+                return 2
+            print({"pause": f"paused: the proxy now refuses requests for '{a.name}'", "resume": f"resumed '{a.name}'",
+                   "remove": f"removed the budget for '{a.name}' (recorded spend is kept)"}[a.action])
+        else:
+            try:
+                prices = pricing.load()
+            except (ValueError, OSError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            names = [a.name] if a.name else budget.features(led)
+            reports = [budget.report(led, n, prices) for n in names]
+            if a.json:
+                print(json.dumps(reports, indent=2))
+            elif a.csv:
+                import csv
+
+                cols = ["feature", "spent_usd", "budget_usd", "state", "hard_limit", "claude_code_sessions", "proxied_requests",
+                        "unpriced_requests", "last_7_days_usd"]
+                w = csv.DictWriter(sys.stdout, cols, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(reports)
+            elif not reports:
+                print("nothing recorded yet. Set one with `smarty budget set <feature> --usd 5`")
+            else:
+                print("\n".join(budget.format_report(r) for r in reports))
+                print(f"\nList-price estimates (prices dated {pricing.PRICES_DATE}). Claude Code sessions use its own figure.\n"
+                      "On a subscription this is not your bill.")
+    finally:
+        led.close()
+    return 0
+
+
 def cmd_audit(a: argparse.Namespace) -> int:
     from . import token_audit  # noqa: WPS433
 
@@ -515,6 +602,8 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
             continue
         for event, mark in (("UserPromptSubmit", HOOK_MARK), ("SessionStart", INDEX_MARK)):
             _strip_marker(s, event, mark)
+        if _mentions(STATUSLINE_MARK, json.dumps(s.get("statusLine", ""))):
+            s.pop("statusLine")
         ap = s.get("enabledMcpjsonServers")
         if isinstance(ap, list) and SERVER_NAME in ap:
             ap.remove(SERVER_NAME)
@@ -581,6 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="where new hooks go: .claude/settings.local.json (default, machine-specific) or settings.json")
     i.add_argument("--python", help="interpreter for hooks/MCP (default: the one running smarty)")
     i.add_argument("--no-hooks", action="store_true")
+    i.add_argument("--statusline", action="store_true", help="show each feature's spend against its budget in Claude Code")
     i.add_argument("--no-mcp", action="store_true")
     i.add_argument("--no-index", action="store_true")
     i.add_argument("--agents-md", nargs="?", const="AUTO", default=None, metavar="FILE",
@@ -598,6 +688,16 @@ def build_parser() -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=helptext)
         sp.add_argument("rest", nargs=argparse.REMAINDER)
         sp.set_defaults(fn=fn)
+    bu = sub.add_parser("budget", help="spend against a budget, per feature")
+    bu.add_argument("action", choices=("show", "set", "use", "pause", "resume", "remove"))
+    bu.add_argument("name", nargs="?", help="feature name")
+    bu.add_argument("--usd", type=float, help="set: the budget in US dollars")
+    bu.add_argument("--hard", action="store_true", help="set: have the proxy refuse requests once the budget is used up")
+    bu.add_argument("--root", default=".", help="use: the repository to count against the feature")
+    bu.add_argument("--ledger", help="ledger file (default ~/.smarty/ledger.db)")
+    bu.add_argument("--json", action="store_true")
+    bu.add_argument("--csv", action="store_true")
+    bu.set_defaults(fn=cmd_budget)
     ex = sub.add_parser("explain", help="show which code a query would retrieve, and why")
     common(ex)
     ex.add_argument("query")

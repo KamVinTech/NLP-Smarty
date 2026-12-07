@@ -510,7 +510,7 @@ Every savings number the product shows must come from here. Protocol, fixed befo
 | M0 | 0.6.1 bug fixes: **symlink containment (done)**, `.env` gluing (done), tool descriptions out of `strict`, no whitespace-only edits, `HEAD` support, worktree detection via `git rev-parse`, WAL + busy_timeout on the current index | 0.6.1 (small, safe) |
 | M1 | **Done** (see §2.18): `dbutil`, `locks`, `gitio`, `codecache` with L0-L2, migration from `.smarty/index.db`, acceptance tests | 0.7.0 |
 | M2 | **Done** (see §2.19): stored import graph and git state (instead of L3), time-boxed hook, background refresher, breaker, `explain`, doctor metrics | 0.7.0 |
-| M3 | Meter rename and gate default off, ledger v2, pricing, budgets, statusline | 0.8.0 |
+| M3 | **Done** (see §2.20): gate off by default, ledger v2, pricing, budgets, status line | 0.8.0 |
 | M4 | Config layering, public API additions, docs | 0.8.0 |
 | E1 | Evaluation harness (§2.14) and the first full A/B; runs alongside M1-M3 | Required before any savings claim in docs or UI |
 
@@ -567,6 +567,21 @@ Hook end to end (new process, stdin to output), synthetic Python repos, macOS:
 **Concurrency defect found by CI in M1, fixed here:** several processes opening a brand-new index at once could get `database is locked` (switching a database to WAL ignores `busy_timeout`). Opening now retries that step and no longer writes to an existing index. Reproduced locally at 25 failures in 2,400 opens; 0 after the fix.
 
 0.6.1 returned context on that very first prompt by indexing while you waited (0.4 s at 2k files, 3.7 s at 20k). Retrieval on the golden set is unchanged.
+
+## 2.20 M3 as built (differences from the plan)
+
+| Topic | Planned | Built |
+|---|---|---|
+| Where spend comes from | The proxy only | **Claude Code's status line first** (it receives the session cost Claude Code computes): no proxy, no keys, nothing in the request path. The proxy remains for SDK traffic and is the only place a limit can block |
+| Feature attribution | header, `$CONTEXTGATE_FEATURE`, workspace mapping | The proxy cannot see the client's environment, so it takes a header, a `/f/<name>` base-URL prefix, `--feature`, or the repository mapping (read from the working directory the agent states in the request). The env variable applies to the status line |
+| Hard limit response | 429-style | **400** `invalid_request_error`: clients retry 429s, and a spent budget does not return by retrying |
+| Pre-send estimate | A range per request | Not built: a request is mostly history and cached context the client assembles; `budget show` gives the median cost of recent proxied requests instead |
+| Prices | `pricing` with multipliers | Per-model table dated 2026-12-07 from the official pricing page (reads are 0.05x or 0.025x on newer models, not 0.1x); 1-hour cache writes priced separately; Haiku 5.5 long-prompt tier; unknown models unpriced |
+| Forecast | "lasts N days" | Only with at least 2 days of history |
+| Status line registration | Part of `init` | Opt-in `init --statusline`; never replaces an existing status line |
+| Not modelled | | Fast mode, US-only inference, batch discounts, server-tool fees, subscription billing |
+
+Verified: cost math against the worked example on the pricing page; an installed wheel registers the status line, records a session and reports it. Verified on a live terminal Claude Code session (2026-12-07): the status line ran and the session's cost was recorded against the mapped feature. Not verified: the desktop app, which the status line documentation does not mention.
 
 ---
 

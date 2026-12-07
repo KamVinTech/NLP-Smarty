@@ -9,7 +9,7 @@
 1. [What it is, and what it is not](#what-it-is-and-what-it-is-not)
 2. [Architecture](#architecture)
 3. [Quickstart](#quickstart)
-4. [Surface 1: gateway proxy](#surface-1-gateway-proxy-smarty-serve)
+4. [Budgets](#budgets-what-each-feature-costs-smarty-budget) · [Surface 1: meter and budget proxy](#surface-1-meter-and-budget-proxy-smarty-serve)
 5. [Surface 2: repo intelligence for coding agents](#surface-2-repo-intelligence-for-coding-agents-smarty-init)
 6. [Surface 3: VS Code extension](#surface-3-vs-code-extension)
 7. [The optimizer pipeline](#the-optimizer-pipeline-pipelinepy)
@@ -126,24 +126,46 @@ The public names are pinned by `tests/test_public_api.py`, which also executes t
 
 ---
 
-## Surface 1: gateway proxy (`smarty serve`)
+## Budgets: what each feature costs (`smarty budget`)
 
-An OpenAI- and Anthropic-compatible local proxy for any SDK or pipeline.
+Set a budget, say which repository counts against it, and see spend in Claude Code's status line.
 
 ```bash
-python3 smarty_cli.py serve --upstream https://api.openai.com --profile strict   # base_url=http://127.0.0.1:8787/v1
-python3 smarty_cli.py serve --upstream https://api.anthropic.com                 # ANTHROPIC_BASE_URL=http://127.0.0.1:8787
-python3 smarty_cli.py stats [--prices prices.json] [--since 24h]                 # measured savings ledger
-python3 smarty_cli.py bench traffic.jsonl                                        # offline replay of recorded requests
+smarty budget set login-page --usd 5            # add --hard to have the proxy refuse requests once it is used up
+smarty budget use login-page                    # run inside the repository
+smarty init --statusline                        # shows: login-page $1.84 / $5.00 (37%)  session $0.62
+smarty budget show                              # per feature: spend, state, where proxied cost goes (--json / --csv)
+smarty budget pause login-page | resume | remove
 ```
 
-Options (`python3 gateway.py -h`): `--host` (default `127.0.0.1`), `--port` (`8787`), `--profile`, `--ledger PATH` / `--no-ledger`, `--record FILE`, `--force-usage` (OpenAI streaming only), `--no-audit`, `--timeout`, `--verbose`, `--allow-remote`.
+- **Where the money figures come from.** Claude Code sessions use the session cost Claude Code itself reports to status line commands. Requests through the proxy use the provider's token usage times a price table (dated, with cache write and read rates per model; override in `~/.contextgate/prices.json`; unknown models are left unpriced, never guessed).
+- **They are list-price estimates.** On a Claude subscription this is not your bill.
+- **Which feature:** `X-ContextGate-Feature` header or `/f/<name>` in the base URL (proxy), `--feature` (proxy) or `$CONTEXTGATE_FEATURE` (status line), then the repository's `budget use` mapping, else `unassigned`. Branch names are not used.
+- **States:** ok, warning (80%), limit, paused. Only a paused budget or a `--hard` one that is used up blocks anything, and only at the proxy: it returns a clear error naming the command that fixes it. A request is never edited or cut short.
+- **Status line caveats:** it is a terminal `claude` feature (it appears after you trust the folder) and refreshes every 30 s, so idle sessions also show what your other sessions spent; `init` will not replace a status line you already have. A session going through the local proxy is counted once, by the proxy.
+- **Not shown:** "money saved by ContextGate". The only measured savings are the optional gate's (about 0% on Claude Code traffic); the effect of retrieval on cost has not been proven yet.
 
-**Profiles**
+---
 
-| Profile | Does |
+## Surface 1: meter and budget proxy (`smarty serve`)
+
+An OpenAI- and Anthropic-compatible local proxy for any SDK or pipeline. **By default it changes nothing:** requests are forwarded byte for byte while usage and cost are recorded.
+
+```bash
+python3 smarty_cli.py serve --upstream https://api.anthropic.com                 # ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+python3 smarty_cli.py serve --upstream https://api.openai.com --gate safe        # base_url=http://127.0.0.1:8787/v1, gate on
+python3 smarty_cli.py stats [--prices prices.json] [--since 24h]                 # request ledger
+python3 smarty_cli.py bench traffic.jsonl                                        # what each gate mode would save on recorded requests
+```
+
+Options (`python3 gateway.py -h`): `--host` (default `127.0.0.1`), `--port` (`8787`), `--gate` (`off` by default), `--feature NAME`, `--prices FILE`, `--ledger PATH` / `--no-ledger`, `--record FILE`, `--force-usage` (OpenAI streaming only), `--no-audit`, `--timeout`, `--verbose`, `--allow-remote`.
+
+**Gate modes** (`--profile` still works as a synonym for `--gate`)
+
+| Mode | Does |
 |---|---|
-| `strict` (default) | Prose the user typed, only. Tool definitions, system prompts and everything else are forwarded byte-identical |
+| `off` (default) | Nothing: the exact bytes received are forwarded |
+| `safe` (alias `strict`) | Prose the user typed, only. Tool definitions, system prompts and everything else are forwarded byte-identical |
 | `balanced` | + hedging words, tool-schema `description` strings, causal duplicate collapse |
 | `aggressive` | + articles in long prose |
 

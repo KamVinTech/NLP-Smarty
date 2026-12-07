@@ -18,6 +18,7 @@ import gzip
 import http.client
 import json
 import os
+import re
 import signal
 import ssl
 import sys
@@ -26,7 +27,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from . import gate
+from . import budget, gate, pricing
 from . import ledger as lg
 from . import pipeline as _p
 from .data_contracts import OptimizationTrace
@@ -38,15 +39,45 @@ MAX_BODY = 64 * 1024 * 1024
 _REMINDER_RE = __import__("re").compile(r"<system-reminder>.*?</system-reminder>", __import__("re").S)
 
 
+GATE_MODES = ("off", "safe", "strict", "balanced", "aggressive")  # "safe" is the clearer name for "strict"
+_FEATURE_PREFIX = re.compile(r"/f/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?=/)")
+_WORKDIR = re.compile(r"[Ww]orking directory(?: is)?:?\s*\**\s*`?(/[^\s`<>\"\\]+)")
+
+
+def split_feature(path: str) -> tuple[str | None, str]:
+    """`/f/login-page/v1/messages` -> ("login-page", "/v1/messages"): works with any client that takes a base URL."""
+    m = _FEATURE_PREFIX.match(path)
+    return (m.group(1), path[m.end():]) if m else (None, path)
+
+
+def working_directory(body: dict | None) -> str | None:
+    """The directory an agent says it works in (Claude Code states it in the request), for the repository mapping."""
+    if not body:
+        return None
+    parts: list = [body.get("system")] + [m.get("content") for m in (body.get("messages") or [])[:3] if isinstance(m, dict)]
+    for content in parts:
+        blocks = content if isinstance(content, list) else [content]
+        for b in blocks:
+            text = b.get("text") if isinstance(b, dict) else b
+            found = _WORKDIR.search(text) if isinstance(text, str) else None
+            if found:
+                return found.group(1).rstrip(".,)")
+    return None
+
+
 class Config:
-    def __init__(self, upstream: str, profile: str = "strict", ledger: lg.Ledger | None = None, record_path: str | None = None,
+    def __init__(self, upstream: str, profile: str = "off", ledger: lg.Ledger | None = None, record_path: str | None = None,
                  timeout: float = 600.0, force_usage: bool = False, audit: bool = True, verbose: bool = False,
-                 max_body: int = MAX_BODY) -> None:
+                 max_body: int = MAX_BODY, feature: str | None = None, prices: dict | None = None) -> None:
         u = urllib.parse.urlsplit(upstream)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError(f"--upstream must be an http(s) URL, got {upstream!r}")
-        if profile not in gate.PROFILES:
-            raise ValueError(f"unknown profile {profile!r}; choose from {', '.join(gate.PROFILES)}")
+        if profile not in GATE_MODES:
+            raise ValueError(f"unknown profile {profile!r}; choose from {', '.join(GATE_MODES)}")
+        profile = "strict" if profile == "safe" else profile
+        if feature is not None and not budget.valid_name(feature):
+            raise ValueError(f"invalid feature name {feature!r} (letters, digits, . _ - ; at most 64)")
+        self.feature, self.prices = feature, prices if prices is not None else pricing.load()
         self.upstream, self.scheme, self.host, self.port = upstream, u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80)
         self.base_path = u.path.rstrip("/")
         self.profile, self.ledger, self.record_path = profile, ledger, record_path
@@ -126,8 +157,9 @@ def _anthropic_usage(u: dict) -> dict:
         return {"prompt": None, "completion": None, "cache_read": None, "cache_write": None}
     rd, wr = u.get("cache_read_input_tokens") or 0, u.get("cache_creation_input_tokens") or 0
     inp = u.get("input_tokens")
+    by_ttl = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
     return {"prompt": (inp + rd + wr) if isinstance(inp, int) else None, "completion": u.get("output_tokens"),
-            "cache_read": rd, "cache_write": wr}
+            "cache_read": rd, "cache_write": wr, "cache_write_1h": by_ttl.get("ephemeral_1h_input_tokens") or 0}
 
 
 class StreamState:
@@ -247,7 +279,7 @@ def make_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
             if raw is None:
                 self.close_connection = True
                 return self._send_error_json(413, "request body too large", "contextgate_request_too_large")
-            path = self.path
+            url_feature, path = split_feature(self.path)
             kind = route_kind(self.command, path)
             original: dict | None = None
             forward_body, res, error = raw, None, ""
@@ -257,7 +289,14 @@ def make_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
                     original = parsed if isinstance(parsed, dict) else None
                 except (ValueError, UnicodeDecodeError, RecursionError):
                     original = None
-                if original is not None:
+                feature = self._feature(url_feature, original)
+                refusal = self._refusal(feature)
+                if refusal:
+                    return self._refuse(kind, path, original, feature, refusal)
+                if original is not None and cfg.profile == "off":
+                    if cfg.record_path:
+                        self._record(original)  # forwarded exactly as received
+                elif original is not None:
                     try:
                         res = gate.gate_request(original, cfg.profile, kind)
                         send = res.body
@@ -271,7 +310,39 @@ def make_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
                     except Exception as exc:  # fail open: forward exactly what we received
                         res, forward_body, error = None, raw, f"{type(exc).__name__}"
             gate_ms = (time.perf_counter() - t_req) * 1000
-            self._relay(path, forward_body, original, res, gate_ms, error, kind)
+            self._relay(path, forward_body, original, res, gate_ms, error, kind,
+                        self._feature(url_feature, original) if kind else None)
+
+        def _feature(self, url_feature: str | None, original: dict | None) -> str:
+            header = self.headers.get("X-ContextGate-Feature")
+            for candidate in (header, url_feature, cfg.feature):
+                if budget.valid_name(candidate):
+                    return candidate  # type: ignore[return-value]
+            try:
+                return budget.feature_for_path(working_directory(original)) or budget.UNASSIGNED
+            except Exception:
+                return budget.UNASSIGNED
+
+        def _refusal(self, feature: str) -> str | None:
+            if cfg.ledger is None:
+                return None
+            try:
+                return budget.blocks(cfg.ledger, feature)
+            except Exception:  # bookkeeping trouble must never block work
+                return None
+
+        def _refuse(self, kind: str, path: str, original: dict | None, feature: str, message: str) -> None:
+            """400, not 429: clients retry 429s, and a spent budget does not come back by retrying."""
+            error = {"type": "invalid_request_error", "message": message}
+            body = json.dumps({"type": "error", "error": error} if kind == "anthropic" else {"error": error}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-ContextGate-Budget", "refused")
+            self.end_headers()
+            self.wfile.write(body)
+            self._ledger(kind, dict(route=urllib.parse.urlsplit(path).path, host=cfg.host, model=(original or {}).get("model"),
+                                    profile=cfg.profile, api=kind, status=400, error="budget", feature=feature))
 
         def _record(self, body: dict) -> None:
             fd = os.open(cfg.record_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -282,8 +353,10 @@ def make_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
             with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": time.time(), "body": body}, ensure_ascii=False) + "\n")
 
-        def _relay(self, path: str, body: bytes, original: dict | None, res: Any, gate_ms: float, error: str, kind: str | None) -> None:
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP | {"host", "content-length", "accept-encoding"}}
+        def _relay(self, path: str, body: bytes, original: dict | None, res: Any, gate_ms: float, error: str, kind: str | None,
+                   feature: str | None = None) -> None:
+            local = HOP_BY_HOP | {"host", "content-length", "accept-encoding", "x-contextgate-feature"}
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in local}
             headers["Host"] = cfg.host if cfg.port in (80, 443) else f"{cfg.host}:{cfg.port}"
             headers["Accept-Encoding"] = "identity"
             if body or self.command in ("POST", "PUT", "PATCH"):
@@ -292,7 +365,7 @@ def make_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
                        stream=bool((original or {}).get("stream")), applied=bool(res and res.applied), api=kind,
                        raw_tokens=res.raw_tokens if res else None, fwd_tokens=res.fwd_tokens if res else None,
                        gate_ms=gate_ms, fallbacks=res.fallbacks if res else 0, protected_ok=res.protected_ok if res else True,
-                       error=error or None)
+                       error=error or None, feature=feature)
             t_up = time.perf_counter()
             conn = None
             try:
@@ -355,6 +428,12 @@ def make_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
                 row["upstream_ms"] = (time.perf_counter() - t_up) * 1000
                 row["up_prompt_tokens"], row["up_completion_tokens"] = usage.get("prompt"), usage.get("completion")
                 row["up_cache_read_tokens"], row["up_cache_write_tokens"] = usage.get("cache_read"), usage.get("cache_write")
+                row["up_cache_write_1h_tokens"] = usage.get("cache_write_1h")
+                if resp.status == 200 and usage.get("prompt") is not None:
+                    row["cost_usd"] = pricing.request_cost(row.get("model"), usage["prompt"], usage.get("completion") or 0,
+                                                           usage.get("cache_read") or 0, usage.get("cache_write") or 0,
+                                                           usage.get("cache_write_1h") or 0, cfg.prices)
+                    row["price_date"] = pricing.PRICES_DATE
                 if cfg.audit and kind and original is not None and resp.status == 200:
                     try:
                         a = audit_response(original, text, kind)
@@ -386,7 +465,7 @@ def serve(host: str, port: int, cfg: Config) -> None:
     if cfg.scheme == "http" and cfg.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"warning: upstream {cfg.upstream} is plain http on a non-loopback host; API keys travel unencrypted", file=sys.stderr)
     srv = make_server(host, port, cfg)
-    print(f"gateway listening on http://{host}:{srv.server_address[1]}  ->  {cfg.upstream}  (profile: {cfg.profile}, "
+    print(f"gateway listening on http://{host}:{srv.server_address[1]}  ->  {cfg.upstream}  (gate: {cfg.profile}, "
           f"ledger: {cfg.ledger.path if cfg.ledger else 'off'})", file=sys.stderr)
     print(f"OpenAI-compatible: base_url=http://{host}:{srv.server_address[1]}/v1   Anthropic: ANTHROPIC_BASE_URL=http://{host}:{srv.server_address[1]}",
           file=sys.stderr)
@@ -409,13 +488,16 @@ def serve(host: str, port: int, cfg: Config) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="gateway", description="OpenAI-compatible and Anthropic compression gateway")
+    ap = argparse.ArgumentParser(prog="gateway", description="Local meter and budget proxy for OpenAI-compatible and Anthropic APIs")
     ap.add_argument("--upstream", default=os.environ.get("SMARTY_UPSTREAM"), required=not os.environ.get("SMARTY_UPSTREAM"),
                     help="upstream base URL, e.g. https://api.openai.com, https://api.anthropic.com or https://router.huggingface.co")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8787)
     ap.add_argument("--allow-remote", action="store_true", help="allow binding to a non-loopback address (credentials pass through!)")
-    ap.add_argument("--profile", default="strict", choices=sorted(gate.PROFILES))
+    ap.add_argument("--gate", "--profile", dest="profile", default="off", choices=GATE_MODES,
+                    help="rewrite your typed text before forwarding (default: off, requests are forwarded byte for byte)")
+    ap.add_argument("--feature", help="count requests from this proxy against this budget")
+    ap.add_argument("--prices", help="JSON price overrides (default: ~/.contextgate/prices.json)")
     ap.add_argument("--ledger", default=lg.DEFAULT_PATH)
     ap.add_argument("--no-ledger", action="store_true")
     ap.add_argument("--record", help="append ORIGINAL request bodies to this JSONL file for offline `bench` (contains your prompts!)")
@@ -434,8 +516,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         cfg = Config(a.upstream, a.profile, None if a.no_ledger else lg.Ledger(a.ledger), a.record, a.timeout,
-                     a.force_usage, not a.no_audit, a.verbose)
-    except ValueError as exc:
+                     a.force_usage, not a.no_audit, a.verbose, feature=a.feature, prices=pricing.load(a.prices))
+    except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if a.record:

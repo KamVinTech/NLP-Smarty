@@ -91,7 +91,7 @@ def gw(tmp_path, up):
 
     def make(**kw):
         led = lg.Ledger(str(tmp_path / "l.db"))
-        srv = gateway.make_server("127.0.0.1", 0, gateway.Config(f"http://127.0.0.1:{up.port}", ledger=led, **kw))
+        srv = gateway.make_server("127.0.0.1", 0, gateway.Config(f"http://127.0.0.1:{up.port}", profile="strict", ledger=led, **kw))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         started.append((srv, led))
         return srv.server_address[1], led
@@ -203,7 +203,7 @@ def test_user_text_for_audit_skips_tool_results_and_reminders():
 
 
 def test_usage_normalisation_and_stream_state():
-    assert gateway._anthropic_usage(USAGE) == {"prompt": 820, "completion": 9, "cache_read": 700, "cache_write": 100}
+    assert gateway._anthropic_usage(USAGE) == {"prompt": 820, "completion": 9, "cache_read": 700, "cache_write": 100, "cache_write_1h": 0}
     assert gateway._anthropic_usage({}) == {"prompt": None, "completion": None, "cache_read": None, "cache_write": None}
     assert gateway._openai_usage({"prompt_tokens": 50, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 40}}) == \
         {"prompt": 50, "completion": 3, "cache_read": 40, "cache_write": None}
@@ -214,4 +214,4 @@ def test_usage_normalisation_and_stream_state():
                {"type": "message_delta", "usage": {"output_tokens": 7}}):
         st.feed(b"data: " + json.dumps(ev).encode())
     st.feed(b"event: ping"); st.feed(b"data: [DONE]"); st.feed(b"data: not json")
-    assert st.result() == ("hi", {"prompt": 5, "completion": 7, "cache_read": 0, "cache_write": 0})
+    assert st.result() == ("hi", {"prompt": 5, "completion": 7, "cache_read": 0, "cache_write": 0, "cache_write_1h": 0})
