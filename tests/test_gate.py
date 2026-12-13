@@ -347,3 +347,41 @@ def test_a_change_that_would_only_alter_spacing_is_not_made():
     body = {"messages": [{"role": "user", "content": text}]}
     r = gate.gate_openai_request(body, "strict")
     assert r.body == body and not r.applied
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Could you please basically go ahead and fix the `get_user()` function for me? I would really like you to make sure "
+     "that you do not use recursion.",
+     "Go ahead and fix the `get_user()` function for me? Make sure that you do not use recursion."),
+    ("I would like you to please write a Selenium test.", "Write a Selenium test."),
+    ("In order to keep it safe, validate it. Due to the fact that clients depend on it, keep the name.",
+     "To keep it safe, validate it. Because clients depend on it, keep the name."),
+    ("Basically, we should ship.\n- Could you please add tests.", "We should ship.\n- Add tests."),
+    ("Fix it. Basically, `get_user` is wrong.", "Fix it. `get_user` is wrong."),
+])
+def test_filler_removal_leaves_whole_capitalised_sentences(text, expected):
+    assert gate.gate_text(text, "balanced") == (expected, True)
+
+
+@pytest.mark.parametrize("level", [1, 2, 3])
+@pytest.mark.parametrize("text", [
+    "I want it to return early.",
+    "I need them to stay sorted.",
+    "I would appreciate you checking the logs.",
+    "Could you please not use recursion.",
+    "I would like you to not use recursion.",
+    "I need you to never modify the input.",
+    "we should keep the\nnames as they are.",
+])
+def test_nothing_is_removed_when_the_rest_would_not_stand_alone(level, text):
+    assert gate.gate_text(text, level) == (text, True)
+
+
+def test_a_stranded_negation_only_keeps_its_own_sentence():
+    out, ok = gate.gate_text("Could you please fix it. I need you to never modify the input.", "balanced")
+    assert ok and out == "Fix it. I need you to never modify the input."
+
+
+def test_the_authors_lowercase_and_wrapped_lines_are_not_capitalised():
+    assert gate.gate_text("fix it. could you please run it", 1)[0] == "fix it. run it"
+    assert gate.gate_text("we want\nbasically more tests", 2)[0] == "we want\nmore tests"
