@@ -296,13 +296,15 @@ _LEXICAL_PHRASE_MAP: list[tuple[re.Pattern, str, str]] = [
 _FILLER_PATTERNS: list[re.Pattern] = [
     re.compile(p, re.IGNORECASE) for p in [
         r"\bi was wondering if (?:you could (?:please |kindly )?)?",
-        r"\bi would (?:really )?(?:like|love|appreciate)(?: it)? (?:if you could (?:please |kindly )?|to )?",
+        # "you to" goes with the opener; before any other "you ..." the opener stays, so no sentence is left headless
+        r"\bi would (?:really )?(?:like|love|appreciate)(?: it)? (?:if you (?:could|would|can) (?:please |kindly )?"
+        r"|(?:(?:for )?you )?to |(?!(?:for )?you\b|your\b|if\b|it if\b|(?:it|them|this|that) to\b))",
         r"\bcould you (?:please |kindly )?(?:help me (?:to )?|assist me (?:in |with |to )?)?",
         r"\bwould you (?:please |kindly )?(?:be able to |mind )?",
         r"\bcan you (?:please |kindly )?(?:help me (?:to )?)?",
         r"\bplease (?:help me (?:to )?|assist me (?:to )?)?",
-        r"\bi need (?:you to |help (?:with |to )?)?",
-        r"\bi want (?:you to )?",
+        r"\bi need (?:you to |help (?:with |to )?|(?!you\b|your\b|(?:it|them|this|that) to\b))",
+        r"\bi want (?:you to |(?!you\b|your\b|(?:it|them|this|that) to\b))",
         r"^(?:please\s+)?tell me\s+(?=(?:what|who|when|where|why|how)\b)",
         r"\bjust (?:quickly |briefly |simply )+",
         r"\b(?:quickly|briefly|kindly)\s+(?=(?:write|generate|create|extract|parse|search|run|explain|tell|find|select|build|update|modify|fix|refactor)\b)",

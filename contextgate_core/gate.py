@@ -63,6 +63,7 @@ _PROT_RES = [re.compile(p) for p in (
     r"\b[a-z]+(?:[A-Z][a-z0-9]*)+\b",                                       # lowerCamel
     r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b",                                 # dotted names (os.path.join)
     r"\"(?:\\.|[^\"\\\n]){2,}\"",                                           # double-quoted literals
+    r"[\ue000\ue001]",                                                       # reserved: the removal markers below
 )]
 _NEG_SPAN = re.compile(_p._NEGATION_SPAN_PATTERN.pattern, re.IGNORECASE)    # "never modify the input" (word + up to 4)
 _DIGIT_TOKEN = re.compile(r"\d[\w.\-:/,%]*")
@@ -134,16 +135,59 @@ def protected_ranges(text: str) -> list[tuple[int, int]]:
 _SPACED_PUNCT = re.compile(r"[ \t]+([,;.!?])(?=\s|$)")
 
 
-def _compress_prose(seg: str, level: int) -> str:
+# Every removal leaves a marker, so sentence starts are repaired only where the gate itself cut something: the
+# author's own lowercase sentences are never "fixed". CAP = the removed text began with a capital.
+_CAP, _LOW = "", ""
+_MARKS = re.compile("((?:[][ \t]*)+)(,[ \t]*)?")
+_LINE_MARKER = re.compile(r"(?:\A|(?<=\n))[ \t]*(?:[-*+>]|\d+[.)]|#{1,6})[ \t]+\Z")          # "- ", "1. ", "## "
+_SENTENCE_BREAK = re.compile(r"[.!?][\"')\]]*[ \t]+|\n")
+# a span that cannot open a sentence as it stands: capitalising it would alter a protected negation
+_LOWER_NEGATION = re.compile(r"(?:not|never|without|except|unless|neither|nor|cannot|do not|does not|did not|will not|should not)\b")
+
+
+def _at_sentence_start(before: str) -> bool:
+    before = _LINE_MARKER.sub("\n\n", before)
+    body = before.rstrip(" \t")
+    if not body:
+        return True
+    if body.endswith("\n"):                                  # a hard-wrapped line does not start a sentence
+        above = body[:-1].rstrip(" \t")
+        return not above or above[-1] in ".!?:\n"
+    end = body.rstrip("\"')]")
+    return body != before and end.endswith((".", "!", "?")) and not end.lower().endswith(("e.g.", "i.e."))
+
+
+def _mark(rep: str):
+    return lambda m: (_CAP if m.group(0)[:1].isupper() else _LOW) + m.expand(rep)
+
+
+def _repair_starts(text: str, before: str) -> str:
+    """Drop the markers; where one opened a sentence, also drop the orphaned comma and restore the capital."""
+    out, pos, capitalise = "", 0, False
+    for m in _MARKS.finditer(text):
+        chunk = text[pos:m.start()]
+        out += chunk[:1].upper() + chunk[1:] if capitalise else chunk
+        spaces = m.group(1).replace(_CAP, "").replace(_LOW, "")
+        start = _at_sentence_start((before + out)[-80:])
+        out += spaces + ("" if start else m.group(2) or "")
+        capitalise = start and _CAP in m.group(1)
+        pos = m.end()
+    chunk = text[pos:]
+    return out + (chunk[:1].upper() + chunk[1:] if capitalise else chunk)
+
+
+def _compress_prose(seg: str, level: int, before: str = "") -> str:
+    """``before`` is the (already compressed) text preceding this segment."""
     out = seg
     for pat, rep, _label in _p._LEXICAL_PHRASE_MAP:
-        out = pat.sub(rep, out)
+        out = pat.sub(_mark(rep), out)
     for pat in _p._FILLER_PATTERNS:
-        out = pat.sub(" ", out)
+        out = pat.sub(lambda m: " " + _mark("")(m), out)
     if level >= 2:
-        out = _p._HEDGING_ADVERBS_RE.sub("", out)
+        out = _p._HEDGING_ADVERBS_RE.sub(_mark(""), out)
     if level >= 3 and len(out.split()) > 25:
-        out = _p._AGGRESSIVE_ARTICLES_RE.sub("", out)
+        out = _p._AGGRESSIVE_ARTICLES_RE.sub(_mark(""), out)
+    out = _repair_starts(out, before)
     out = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", out)       # collapse inner runs only: never indentation
     if not _SPACED_PUNCT.search(seg):                       # the author's own "cp file ." / " ?" spacing is never "fixed"
         out = _SPACED_PUNCT.sub(r"\1", out)                  # " ," left behind by a removed filler (not the dot of ".env")
@@ -154,19 +198,35 @@ def _compress_prose(seg: str, level: int) -> str:
     return lead + core + trail
 
 
+def _compress_before(seg: str, level: int, before: str, span: str) -> str:
+    """Compress the prose that leads into protected ``span``, without stranding a negation.
+
+    "Could you please not use X" and "I need you to never touch it" have no grammatical shorter form that leaves the
+    negation verbatim, so their last sentence fragment is forwarded as written.
+    """
+    out = _compress_prose(seg, level, before)
+    if not _LOWER_NEGATION.match(span):
+        return out
+    cut = max((m.end() for m in _SENTENCE_BREAK.finditer(seg)), default=0)
+    head = _compress_prose(seg[:cut], level, before)
+    frag = seg[cut:]
+    done = _compress_prose(frag, level, before + head)
+    if done.split() == frag.split():
+        return out
+    stranded = not done.strip() and frag.lstrip()[:1].isupper() and _at_sentence_start((before + head)[-80:])
+    return head + frag if stranded or span.startswith("not") else out
+
+
 def _compress_segments(text: str, level: int) -> str:
-    parts: list[str] = []
+    out = ""
     pos = 0
     for s, e in protected_ranges(text):
         if s > pos:
-            parts.append(_compress_prose(text[pos:s], level))
-        parts.append(text[s:e])
+            out += _compress_before(text[pos:s], level, out[-80:], text[s:e])
+        out += text[s:e]
         pos = e
     if pos < len(text):
-        parts.append(_compress_prose(text[pos:], level))
-    out = "".join(parts)
-    if text[:1].isupper() and out[:1].islower():              # a removed opener must not lowercase the sentence
-        out = out[:1].upper() + out[1:]
+        out += _compress_prose(text[pos:], level, out[-80:])
     return out
 
 
